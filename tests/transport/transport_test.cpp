@@ -1,12 +1,12 @@
 #include "communication/endpoint_setup.hpp"
-#include "communication/transport.hpp"
-#include "drivers/can/zephyr_can.hpp"
-#include "drivers/uart/zephyr_uart.hpp"
 
 #include <string.h>
 #include <zephyr/device.h>
+#include <zephyr/drivers/can.h>
 #include <zephyr/drivers/serial/uart_emul.h>
+#include <zephyr/drivers/uart.h>
 #include <zephyr/ztest.h>
+#include <zephyr/sys/util.h>
 
 using namespace robot::communication;
 
@@ -14,64 +14,121 @@ namespace {
 
 constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
 
+constexpr const device *uart2 = DEVICE_DT_GET(DT_NODELABEL(transport_uart2));
+constexpr const device *can_device = DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus));
+using robot::drivers::CanBackend;
+using robot::drivers::UartBackend;
+
+constinit robot::drivers::ZephyrCan can_driver{can_device, CanBackend::cooperative_loopback};
+constinit robot::drivers::ZephyrCan can2_driver{
+    DEVICE_DT_GET(DT_NODELABEL(transport_can2)), CanBackend::cooperative_loopback};
+constinit robot::drivers::ZephyrUart uart_driver{uart, UartBackend::cooperative_emulator};
+constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartBackend::cooperative_emulator};
+CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
+CanFrame can2_rx[2];
+CanRxRoute can_routes[]{{{0x123, 0x7ff, false}, can_rx}};
+CanRxRoute can2_routes[]{{{0x123, 0x7ff, false}, can2_rx}, CanRxRoute{{0x123, 0x7ff, false}}};
+UartChunk serial_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
+UartChunk serial2_rx[2];
+TxStorage<CanFrame> can_tx;
+TxStorage<CanFrame> can2_tx;
+TxStorage<UartPayload> serial_tx;
+TxStorage<UartPayload> serial2_tx;
+CanEndpointStorage can_storage{can_driver, can_tx, can_routes};
+CanEndpointStorage can2_storage{can2_driver, can2_tx, can2_routes};
+UartEndpointStorage serial_storage{uart_driver, serial_tx, serial_rx};
+UartEndpointStorage serial2_storage{uart2_driver, serial2_tx, serial2_rx};
+CanEndpoint can{can_storage};
+CanEndpoint can2{can2_storage};
+UartEndpoint serial{serial_storage};
+UartEndpoint serial2{serial2_storage};
+
+constexpr unsigned requests_per_producer = 24;
+K_THREAD_STACK_ARRAY_DEFINE(producer_stacks, 2, 1024);
+k_thread producers[2];
+
+void submit_frames(void *, void *, void *)
+{
+    // Use an ID that won't fill the receive test route.
+    const CanFrame frame{.id = 0x124, .size = 1, .data = {0x21}};
+    for (unsigned i = 0; i < requests_per_producer; ++i) {
+        while (can.try_submit(frame).result == SubmitResult::busy) {
+            k_msleep(1);
+        }
+    }
+}
+
 void *start_transports()
 {
-    static constinit robot::drivers::ZephyrCan can_driver{DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus))};
-    static constinit robot::drivers::ZephyrUart uart_driver{uart};
-    zassert_ok(start_can(can_driver, {0x123, 0x7ff, false}, true));
-    zassert_ok(start_uart(uart_driver));
+    zassert_ok(can.start({.loopback = true}));
+    zassert_ok(can2.start({.loopback = true}));
+    zassert_ok(serial.start());
+    zassert_ok(serial2.start());
+    static const ServiceEndpoint endpoints[]{can, can2, serial, serial2};
+    zassert_ok(start_service(endpoints));
     return nullptr;
+}
+
+void drain_completions(void *)
+{
+    TxCompletion completion{};
+    while (can.try_take_completion(completion)) {}
+    while (can2.try_take_completion(completion)) {}
+    while (serial.try_take_completion(completion)) {}
+    while (serial2.try_take_completion(completion)) {}
 }
 
 } // namespace
 
 ZTEST(transport, test_can_frame_boundaries_and_filter)
 {
-    const auto completed_before = can_stats().tx_completed;
+    const auto completed_before = can.snapshot_stats().tx.sent;
     CanFrame tx{.id = 0x123, .received_at_us = 0, .size = 3, .extended = false,
                 .data = {0x12, 0x34, 0x56}};
-    zassert_true(try_send_can(tx) == SubmitResult::accepted);
+    zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
     CanFrame rx{};
-    zassert_true(try_receive_can(rx));
+    zassert_true(can.try_receive(rx));
     zassert_equal(rx.id, tx.id);
     zassert_equal(rx.size, tx.size);
     zassert_mem_equal(rx.data, tx.data, tx.size);
 
     tx.id = 0x124;
-    zassert_true(try_send_can(tx) == SubmitResult::accepted);
+    zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
-    zassert_false(try_receive_can(rx));
-    zassert_equal(can_stats().tx_completed - completed_before, 2);
+    zassert_false(can.try_receive(rx));
+    zassert_equal(can.snapshot_stats().tx.sent - completed_before, 2);
     tx.size = 9;
-    zassert_true(try_send_can(tx) == SubmitResult::invalid);
+    zassert_true(can.try_submit(tx).result == SubmitResult::invalid);
 }
 
 ZTEST(transport, test_can_overflow_preserves_queued_frame_order)
 {
-    const auto dropped_before = can_stats().rx_dropped;
+    const auto dropped_before = can.snapshot_stats().rx_dropped;
     constexpr int depth = CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH;
     CanFrame tx{.id = 0x123, .received_at_us = 0, .size = 1, .extended = false, .data = {}};
 
     for (int index = 0; index <= depth; ++index) {
         tx.data[0] = static_cast<uint8_t>(index);
-        zassert_true(try_send_can(tx) == SubmitResult::accepted);
-        k_sleep(K_MSEC(10));
+        zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
+        TxCompletion completion{};
+        zassert_true(WAIT_FOR(can.try_take_completion(completion), 100000, k_msleep(1)));
+        zassert_equal(completion.outcome, TxOutcome::sent);
     }
 
     CanFrame rx{};
     for (int index = 0; index < depth; ++index) {
-        zassert_true(try_receive_can(rx));
+        zassert_true(can.try_receive(rx));
         zassert_equal(rx.data[0], static_cast<uint8_t>(index));
     }
-    zassert_false(try_receive_can(rx));
-    zassert_equal(can_stats().rx_dropped - dropped_before, 1);
+    zassert_false(can.try_receive(rx));
+    zassert_equal(can.snapshot_stats().rx_dropped - dropped_before, 1);
 
-    zassert_true(try_send_can(tx) == SubmitResult::accepted);
+    zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
-    zassert_true(try_receive_can(rx));
+    zassert_true(can.try_receive(rx));
     zassert_equal(rx.data[0], tx.data[0]);
-    zassert_false(try_receive_can(rx));
+    zassert_false(can.try_receive(rx));
 }
 
 ZTEST(transport, test_uart_send_copies_and_fills_multiple_fifo_chunks)
@@ -82,13 +139,13 @@ ZTEST(transport, test_uart_send_copies_and_fills_multiple_fifo_chunks)
         tx[offset] = static_cast<uint8_t>(offset);
     }
     memcpy(expected, tx, sizeof(tx));
-    zassert_true(try_send_uart(tx, sizeof(tx)) == SubmitResult::accepted);
+    zassert_true(serial.try_submit(tx, sizeof(tx)).result == SubmitResult::accepted);
     memset(tx, 0, sizeof(tx));
     k_sleep(K_MSEC(10));
     zassert_equal(uart_emul_get_tx_data(uart, tx, sizeof(tx)), sizeof(tx));
     zassert_mem_equal(tx, expected, sizeof(tx));
-    zassert_equal(uart_stats().tx_fifo_submitted, 1);
-    zassert_equal(uart_stats().tx_failed, 0);
+    zassert_equal(serial.snapshot_stats().tx.fifo_submitted, 1);
+    zassert_equal(serial.snapshot_stats().tx.failed, 0);
 }
 
 ZTEST(transport, test_uart_overflow_marks_next_admitted_chunk)
@@ -96,27 +153,318 @@ ZTEST(transport, test_uart_overflow_marks_next_admitted_chunk)
     UartChunk chunk{};
     constexpr auto queue_bytes = CONFIG_ROBOT_UART_RX_QUEUE_DEPTH * sizeof(chunk.data);
     uint8_t burst[queue_bytes + sizeof(chunk.data)]{};
-    const auto dropped_before = uart_stats().rx_dropped_bytes;
+    const auto dropped_before = serial.snapshot_stats().rx_dropped_bytes;
     zassert_equal(uart_emul_put_rx_data(uart, burst, sizeof(burst)), sizeof(burst));
     k_sleep(K_MSEC(10));
 
-    zassert_true(try_receive_uart(chunk));
+    zassert_true(serial.try_receive(chunk));
     const auto initial_generation = chunk.generation;
     size_t bytes = chunk.size;
-    while (try_receive_uart(chunk)) {
+    while (serial.try_receive(chunk)) {
         zassert_equal(chunk.generation, initial_generation);
         bytes += chunk.size;
     }
     zassert_equal(bytes, queue_bytes);
-    zassert_equal(uart_stats().rx_dropped_bytes - dropped_before, sizeof(burst) - bytes);
+    zassert_equal(serial.snapshot_stats().rx_dropped_bytes - dropped_before, sizeof(burst) - bytes);
 
     const uint8_t marker = 0x5a;
     zassert_equal(uart_emul_put_rx_data(uart, &marker, 1), 1);
     k_sleep(K_MSEC(10));
-    zassert_true(try_receive_uart(chunk));
+    zassert_true(serial.try_receive(chunk));
     zassert_not_equal(chunk.generation, initial_generation);
     zassert_equal(chunk.size, 1);
     zassert_equal(chunk.data[0], marker);
 }
 
-ZTEST_SUITE(transport, nullptr, start_transports, nullptr, nullptr, nullptr);
+ZTEST(transport, test_can_instances_and_latest_route)
+{
+    const auto first_stats = can.snapshot_stats();
+    const auto second_stats = can2.snapshot_stats();
+    auto frame = CanFrame{.id = 0x123, .size = 1, .data = {0x52}};
+    const auto first = can2.try_submit(frame);
+    frame.data[0] = 0x53;
+    const auto second = can2.try_submit(frame);
+    zassert_equal(first.result, SubmitResult::accepted);
+    zassert_equal(second.result, SubmitResult::accepted);
+
+    TxCompletion completion{};
+    const TxTicket tickets[]{first.ticket, second.ticket};
+    for (const auto ticket : tickets) {
+        zassert_true(WAIT_FOR(can2.try_take_completion(completion), 100000, k_msleep(1)));
+        zassert_true(completion.ticket == ticket);
+        zassert_equal(completion.outcome, TxOutcome::sent);
+    }
+    zassert_false(can.try_receive(frame));
+    zassert_equal(can.snapshot_stats().tx.sent, first_stats.tx.sent);
+
+    zassert_true(can2.try_receive(frame));
+    zassert_equal(frame.data[0], 0x52);
+    const auto sequence = frame.sequence;
+    zassert_true(can2.try_receive(frame));
+    zassert_equal(frame.data[0], 0x53);
+    zassert_true(frame.sequence > sequence);
+    zassert_false(can2.try_receive(frame));
+    zassert_true(can2.read_latest(1, frame));
+    zassert_equal(frame.data[0], 0x53);
+    zassert_true(can2.read_latest(1, frame));
+    zassert_equal(can2.snapshot_stats().latest_overwritten, second_stats.latest_overwritten + 1);
+}
+
+ZTEST(transport, test_duplicate_binding_and_startup_rollback)
+{
+    robot::drivers::ZephyrCan second_driver{can_device, CanBackend::cooperative_loopback};
+    CanFrame rx[2];
+    CanRxRoute routes[]{{{0x123, 0x7ff, false}, rx}, CanRxRoute{{0x123, 0x1fffffff, true}}};
+    TxStorage<CanFrame, 1, 1> tx;
+    CanEndpointStorage storage{second_driver, tx, routes};
+    CanEndpoint duplicate{storage};
+
+    zassert_equal(can.start({.loopback = true}), -EALREADY);
+    zassert_equal(duplicate.start({.loopback = true}), -EBUSY);
+    zassert_equal(duplicate.state(), EndpointState::faulted);
+    zassert_ok(duplicate.stop());
+    zassert_ok(can.stop());
+    // Leave room for the standard filter and make the extended filter fail.
+    const can_filter native_filter{.id = 0x456, .mask = 0x7ff, .flags = 0};
+    const auto ignore = [](const device *, can_frame *, void *) {};
+    int existing[CONFIG_CAN_LOOPBACK_MAX_FILTERS - 1];
+    for (auto &id : existing) {
+        id = can_add_rx_filter(can_device, ignore, nullptr, &native_filter);
+        zassert_true(id >= 0);
+    }
+    zassert_true(duplicate.start({.loopback = true}) < 0);
+    zassert_equal(duplicate.state(), EndpointState::faulted);
+    const int reused = can_add_rx_filter(can_device, ignore, nullptr, &native_filter);
+    zassert_true(reused >= 0);
+    can_remove_rx_filter(can_device, reused);
+    for (int id : existing) {
+        can_remove_rx_filter(can_device, id);
+    }
+    zassert_ok(duplicate.stop());
+    zassert_ok(duplicate.start({.loopback = true}));
+    zassert_ok(duplicate.stop());
+    zassert_ok(can.start({.loopback = true}));
+}
+
+ZTEST(transport, test_uart_stop_settles_active_and_queued_requests)
+{
+    const auto before = serial2.snapshot_stats();
+    uint8_t payload[64]{};
+    const auto active = serial2.try_submit(payload, sizeof(payload));
+    const auto queued = serial2.try_submit(payload, sizeof(payload));
+    zassert_equal(active.result, SubmitResult::accepted);
+    zassert_equal(queued.result, SubmitResult::accepted);
+
+    const uint8_t rx_byte = 0x71;
+    zassert_equal(uart_emul_put_rx_data(uart2, &rx_byte, 1), 1);
+    UartChunk old{};
+    zassert_true(WAIT_FOR(serial2.try_receive(old), 100000, k_msleep(1)));
+    k_msleep(10);
+    zassert_false(serial.try_receive(old));
+    zassert_equal(serial2.snapshot_stats().tx.fifo_submitted, before.tx.fifo_submitted);
+    const uint8_t pending = 0x72;
+    zassert_equal(uart_emul_put_rx_data(uart2, &pending, 1), 1);
+    zassert_ok(serial2.stop());
+    zassert_equal(serial2.try_submit(payload, 1).result, SubmitResult::unavailable);
+    zassert_ok(serial2.start());
+    zassert_false(serial2.try_receive(old));
+
+    TxCompletion completion{};
+    zassert_true(serial2.try_take_completion(completion));
+    zassert_true(completion.ticket == queued.ticket);
+    zassert_equal(completion.outcome, TxOutcome::cancelled);
+    zassert_true(serial2.try_take_completion(completion));
+    zassert_true(completion.ticket == active.ticket);
+    zassert_equal(completion.outcome, TxOutcome::unknown);
+    zassert_false(serial2.try_take_completion(completion));
+
+    zassert_equal(uart_emul_get_tx_data(uart2, payload, sizeof(payload)), 32);
+    const auto reopened = serial2.try_submit(&rx_byte, 1);
+    zassert_equal(reopened.result, SubmitResult::accepted);
+    zassert_not_equal(reopened.ticket.session, active.ticket.session);
+    zassert_true(WAIT_FOR(serial2.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_true(completion.ticket == reopened.ticket);
+    zassert_equal(completion.outcome, TxOutcome::fifo_submitted);
+    zassert_equal(uart_emul_get_tx_data(uart2, payload, sizeof(payload)), 1);
+    zassert_equal(payload[0], rx_byte);
+}
+
+ZTEST(transport, test_uart_line_fault_resets_only_its_endpoint)
+{
+    UartChunk chunk{};
+    const uint8_t data = 0x6a;
+    zassert_equal(uart_emul_put_rx_data(uart2, &data, 1), 1);
+    zassert_true(WAIT_FOR(serial2.try_receive(chunk), 100000, k_msleep(1)));
+    const auto old_session = chunk.session;
+    const auto old_generation = chunk.generation;
+    const auto before = serial2.snapshot_stats();
+    const auto healthy_before = serial.snapshot_stats();
+
+    for (uint32_t i = 1; i <= 3; ++i) {
+        uart_emul_set_errors(uart2, UART_ERROR_FRAMING | UART_ERROR_OVERRUN);
+        zassert_equal(uart_emul_put_rx_data(uart2, &data, 1), 1);
+        zassert_true(WAIT_FOR(serial2.snapshot_stats().rx_errors == before.rx_errors + i,
+                              100000, k_msleep(1)));
+    }
+    zassert_equal(serial2.state(), EndpointState::recovering);
+    zassert_equal(serial2.try_submit(&data, 1).result, SubmitResult::unavailable);
+    zassert_equal(uart_emul_put_rx_data(uart, &data, 1), 1);
+    zassert_true(WAIT_FOR(serial.try_receive(chunk), 100000, k_msleep(1)));
+    zassert_equal(chunk.data[0], data);
+    zassert_equal(serial.snapshot_stats().rx_errors, healthy_before.rx_errors);
+    zassert_equal(serial2.snapshot_stats().framing - before.framing, 3);
+    zassert_equal(serial2.snapshot_stats().overrun - before.overrun, 3);
+    zassert_ok(serial2.recover());
+    zassert_equal(serial2.state(), EndpointState::running);
+    zassert_equal(serial2.snapshot_stats().tx.recoveries - before.tx.recoveries, 1);
+    zassert_false(serial2.try_receive(chunk));
+
+    zassert_equal(uart_emul_put_rx_data(uart2, &data, 1), 1);
+    zassert_true(WAIT_FOR(serial2.try_receive(chunk), 100000, k_msleep(1)));
+    zassert_not_equal(chunk.session, old_session);
+    zassert_not_equal(chunk.generation, old_generation);
+    zassert_equal(chunk.sequence, 1);
+}
+
+ZTEST(transport, test_priority_backpressure_and_fifo_order)
+{
+    TxStorage<uint8_t, 2, 4> queue;
+    queue.open_session();
+    const uint8_t normal = 0;
+    const uint8_t high = 1;
+    const TxOptions high_options{.priority = TxPriority::high};
+    TxTicket tickets[6]{};
+    for (size_t i = 0; i < 2; ++i) {
+        const auto submitted = queue.submit(&normal, sizeof(normal), {});
+        zassert_equal(submitted.result, SubmitResult::accepted);
+        tickets[i] = submitted.ticket;
+    }
+    zassert_equal(queue.submit(&normal, sizeof(normal), {}).result, SubmitResult::busy);
+    for (size_t i = 2; i < ARRAY_SIZE(tickets); ++i) {
+        const auto submitted = queue.submit(&high, sizeof(high), high_options);
+        zassert_equal(submitted.result, SubmitResult::accepted);
+        tickets[i] = submitted.ticket;
+    }
+    zassert_equal(queue.submit(&high, sizeof(high), high_options).result, SubmitResult::busy);
+
+    constexpr size_t order[]{2, 3, 4, 0, 5, 1};
+    for (size_t i : order) {
+        zassert_equal(queue.service(&tickets[i], [](void *arg, TxQueue::Slot &slot) {
+            zassert_true(slot.completion.ticket == *static_cast<const TxTicket *>(arg));
+            TxQueue::complete(slot, TxOutcome::sent, 0);
+            return 0;
+        }), ServiceWork::ready);
+        // Early callbacks cannot release a slot until the application takes its result.
+        zassert_equal(queue.submit(&normal, sizeof(normal), {}).result, SubmitResult::busy);
+    }
+    for (size_t i : order) {
+        TxCompletion completion{};
+        zassert_true(queue.take_completion(completion));
+        zassert_true(completion.ticket == tickets[i]);
+        zassert_equal(completion.outcome, TxOutcome::sent);
+    }
+    TxCompletion extra{};
+    zassert_false(queue.take_completion(extra));
+    zassert_equal(queue.stats().normal_high_water, 2);
+    zassert_equal(queue.stats().high_high_water, 4);
+}
+
+ZTEST(transport, test_busy_hardware_and_deadline_on_both_heads)
+{
+    TxStorage<uint8_t, 2, 1> queue;
+    queue.open_session();
+    k_msleep(1);
+    const uint8_t payload = 0;
+    const auto expired = queue.submit(&payload, sizeof(payload), {.expires_at_us = monotonic_us()});
+    zassert_equal(expired.result, SubmitResult::expired);
+
+    const auto deadline = monotonic_us() + 100000;
+    const auto normal = queue.submit(&payload, sizeof(payload), {.expires_at_us = deadline});
+    const auto high = queue.submit(&payload, sizeof(payload),
+                                   {.priority = TxPriority::high, .expires_at_us = deadline});
+    zassert_equal(normal.result, SubmitResult::accepted);
+    zassert_equal(high.result, SubmitResult::accepted);
+    const auto busy = [](void *context, TxQueue::Slot &slot) {
+        auto &attempts = *static_cast<unsigned *>(context);
+        ++attempts;
+        zassert_equal(slot.options.priority, TxPriority::high);
+        return -EAGAIN;
+    };
+    unsigned attempts = 0;
+    zassert_equal(queue.service(&attempts, busy), ServiceWork::retry);
+    zassert_equal(queue.service(&attempts, busy), ServiceWork::retry);
+    k_msleep(110);
+    zassert_equal(queue.service(&attempts, busy), ServiceWork::idle);
+    zassert_equal(attempts, 2);
+    const TxTicket tickets[]{normal.ticket, high.ticket};
+    for (const auto ticket : tickets) {
+        TxCompletion completion{};
+        zassert_true(queue.take_completion(completion));
+        zassert_true(completion.ticket == ticket);
+        zassert_equal(completion.outcome, TxOutcome::expired);
+        zassert_equal(completion.submitted_at_us, 0);
+    }
+}
+
+ZTEST(transport, test_concurrent_producers_share_one_fifo)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(producers); ++i) {
+        k_thread_create(&producers[i], producer_stacks[i],
+                        K_THREAD_STACK_SIZEOF(producer_stacks[i]), submit_frames, nullptr, nullptr,
+                        nullptr, K_PRIO_PREEMPT(0), 0, K_NO_WAIT);
+    }
+    uint64_t last_sequence = 0;
+    unsigned received = 0;
+    bool ordered = true;
+    while (received < ARRAY_SIZE(producers) * requests_per_producer) {
+        TxCompletion completion{};
+        if (!WAIT_FOR(can.try_take_completion(completion), 100000, k_msleep(1))) {
+            break;
+        }
+        ordered &= completion.outcome == TxOutcome::sent &&
+                   completion.ticket.sequence > last_sequence;
+        last_sequence = completion.ticket.sequence;
+        ++received;
+    }
+    for (auto &producer : producers) {
+        if (k_thread_join(&producer, K_MSEC(100)) != 0) {
+            k_thread_abort(&producer);
+        }
+    }
+    zassert_equal(received, ARRAY_SIZE(producers) * requests_per_producer);
+    zassert_true(ordered);
+    TxCompletion extra{};
+    zassert_false(can.try_take_completion(extra));
+}
+
+ZTEST(transport, test_recovery_waits_for_in_flight_completion)
+{
+    TxStorage<uint8_t, 2, 1> queue;
+    queue.open_session();
+    const uint8_t payload = 0;
+    const auto active = queue.submit(&payload, sizeof(payload), {});
+    const auto queued = queue.submit(&payload, sizeof(payload), {});
+    TxQueue::Slot *in_flight = nullptr;
+    zassert_equal(queue.service(&in_flight, [](void *context, TxQueue::Slot &slot) {
+        *static_cast<TxQueue::Slot **>(context) = &slot;
+        return 0;
+    }), ServiceWork::ready);
+    queue.link_fault(-ENETUNREACH);
+    queue.cancel_queued(-ENETUNREACH);
+    zassert_equal(queue.submit(&payload, sizeof(payload), {}).result, SubmitResult::unavailable);
+    const auto faults = queue.fault_count();
+    zassert_false(queue.resume(faults));
+    TxQueue::complete(*in_flight, TxOutcome::failed, -ENETUNREACH);
+    zassert_true(queue.resume(faults));
+    zassert_not_equal(queue.session(), active.ticket.session);
+    TxCompletion completion{};
+    zassert_true(queue.take_completion(completion));
+    zassert_true(completion.ticket == queued.ticket);
+    zassert_equal(completion.outcome, TxOutcome::cancelled);
+    zassert_true(queue.take_completion(completion));
+    zassert_true(completion.ticket == active.ticket);
+    zassert_equal(completion.outcome, TxOutcome::failed);
+    zassert_false(queue.take_completion(completion));
+}
+
+ZTEST_SUITE(transport, nullptr, start_transports, nullptr, drain_completions, nullptr);

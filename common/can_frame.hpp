@@ -10,6 +10,8 @@ struct CanFrame {
     uint8_t size;
     bool extended;
     uint8_t data[8];
+    uint32_t session;
+    uint32_t sequence;
 };
 
 enum class CanState { unavailable, active, warning, passive, bus_off, stopped };

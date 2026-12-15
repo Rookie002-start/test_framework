@@ -8,24 +8,63 @@
 namespace robot::communication {
 
 struct UartChunk {
-    // Reset stream framing before consuming a chunk from a new generation.
+    uint64_t received_at_us;
+    uint32_t session;
+    uint32_t sequence;
+    // Reset framing before consuming a chunk from a new generation.
     uint32_t generation;
     uint8_t size;
     uint8_t data[32];
 };
 
 struct UartStats {
+    TxStats tx;
     uint32_t rx_dropped_bytes;
     uint32_t rx_errors;
-    uint32_t tx_fifo_submitted;
-    uint32_t tx_failed;
+    uint32_t rx_high_water;
+    uint32_t overrun;
+    uint32_t parity;
+    uint32_t framing;
+    uint32_t breaks;
+    uint32_t noise;
+};
+
+struct UartConfig {
+    uint8_t consecutive_error_limit = 3;
+    uint16_t recovery_interval_ms = 20;
+    uint8_t recovery_attempts = 3;
 };
 
 inline constexpr size_t uart_tx_capacity = 128;
 
-// Nonblocking thread APIs. A send copies the entire buffer or admits none of it.
-SubmitResult try_send_uart(const uint8_t *data, size_t size);
-bool try_receive_uart(UartChunk &chunk);
-UartStats uart_stats();
+class UartEndpointStorage;
+struct ServiceEndpoint;
+enum class ServiceWork;
+
+class UartEndpoint {
+public:
+    explicit constexpr UartEndpoint(UartEndpointStorage &storage) : storage_(storage) {}
+    UartEndpoint(const UartEndpoint &) = delete;
+    UartEndpoint &operator=(const UartEndpoint &) = delete;
+
+    // Lifecycle methods belong to one control thread. recover() returns
+    // -EAGAIN when another attempt can be made after the recovery interval.
+    int start(UartConfig config = {});
+    int stop();
+    int recover();
+    EndpointState state() const;
+    EndpointState link_state() const { return state(); }
+
+    Submission try_submit(const uint8_t *data, size_t size, TxOptions options = {});
+    bool try_take_completion(TxCompletion &completion);
+    // Exactly one stream consumer should handle the chunks in FIFO order.
+    bool try_receive(UartChunk &chunk);
+    UartStats snapshot_stats() const;
+
+private:
+    friend struct ServiceEndpoint;
+    ServiceWork service();
+    UartEndpointStorage &storage_;
+};
 
 } // namespace robot::communication

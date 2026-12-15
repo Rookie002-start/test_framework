@@ -7,4 +7,16 @@
 		tx-fifo-size = <256>;
 		latch-buffer-size = <32>;
 	};
+	transport_uart2: transport-uart2 {
+		compatible = "zephyr,uart-emul";
+		status = "okay";
+		current-speed = <115200>;
+		rx-fifo-size = <128>;
+		tx-fifo-size = <32>;
+		latch-buffer-size = <16>;
+	};
+	transport_can2: transport-can2 {
+		compatible = "zephyr,can-loopback";
+		status = "okay";
+	};
 };
