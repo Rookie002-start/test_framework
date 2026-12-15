@@ -1,0 +1,10 @@
+#include <zephyr/dt-bindings/dma/stm32_dma.h>
+
+&dma1 {
+	status = "okay";
+};
+
+&usart2 {
+	dmas = <&dma1 7 STM32_DMA_PERIPH_TX>, <&dma1 6 STM32_DMA_PERIPH_RX>;
+	dma-names = "tx", "rx";
+};

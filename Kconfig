@@ -20,6 +20,13 @@ config ROBOT_UART_RX_QUEUE_DEPTH
 	  Number of UART chunks retained for the consumer. Each chunk holds up
 	  to 32 bytes. Overflow is counted and marks a discontinuity in the stream.
 
+config ROBOT_UART_DMA
+	bool "Select Async DMA for the board's robot-uart"
+	depends on UART_ASYNC_API && DMA
+	help
+	  Select the Async DMA backend for the UART assembled by the application
+	  or board test. Its Devicetree node must provide TX and RX DMA channels.
+
 config ROBOT_TX_NORMAL_DEPTH
 	int "Default normal priority TX slots per endpoint"
 	range 1 64

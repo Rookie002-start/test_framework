@@ -1,71 +1,62 @@
 #include "communication/uart/setup.hpp"
 
-#include <zephyr/drivers/uart.h>
+#include <string.h>
 
 namespace robot::communication {
 
-void UartEndpointStorage::receive_error(int errors)
+void UartEndpointStorage::receive_fault(void *context, drivers::UartRxFault error)
 {
-    const auto key = k_spin_lock(&rx_lock_);
-    ++generation_;
-    ++stats_.rx_errors;
-    if (errors > 0) {
-        stats_.overrun += (errors & UART_ERROR_OVERRUN) != 0;
-        stats_.parity += (errors & UART_ERROR_PARITY) != 0;
-        stats_.framing += (errors & UART_ERROR_FRAMING) != 0;
-        stats_.breaks += (errors & UART_BREAK) != 0;
-        stats_.noise += (errors & UART_ERROR_NOISE) != 0;
+    auto &s = *static_cast<UartEndpointStorage *>(context);
+    if (s.tx_.state() != EndpointState::running) {
+        return;
     }
-    const bool reset = ++consecutive_errors_ >= config_.consecutive_error_limit;
-    k_spin_unlock(&rx_lock_, key);
-    const int status = errors > 0 ? -EIO : errors;
+    const auto key = k_spin_lock(&s.rx_lock_);
+    ++s.generation_;
+    ++s.stats_.rx_errors;
+    s.stats_.overrun += (error.flags & drivers::uart_overrun) != 0;
+    s.stats_.parity += (error.flags & drivers::uart_parity) != 0;
+    s.stats_.framing += (error.flags & drivers::uart_framing) != 0;
+    s.stats_.breaks += (error.flags & drivers::uart_break) != 0;
+    s.stats_.noise += (error.flags & drivers::uart_noise) != 0;
+    const bool reset = error.halted || ++s.consecutive_errors_ >= s.config_.consecutive_error_limit;
+    k_spin_unlock(&s.rx_lock_, key);
     if (reset) {
-        tx_.link_fault(status);
+        s.tx_.link_fault(error.status);
     } else {
-        tx_.record_error(status);
+        s.tx_.record_error(error.status);
     }
 }
 
-void UartEndpointStorage::receive(void *context, drivers::ZephyrUart &port, bool ready, int errors)
+void UartEndpointStorage::receive(void *context, const uint8_t *data, size_t size, bool discard)
 {
     auto &s = *static_cast<UartEndpointStorage *>(context);
-    const bool running = s.tx_.state() == EndpointState::running;
-    if (errors != 0 && running) {
-        s.receive_error(errors);
-    }
-    if (!ready) {
-        return;
-    }
     UartChunk chunk{};
     chunk.session = s.tx_.session();
-    const bool discard = errors != 0 || !running;
-    int received;
-    do {
+    while (size != 0) {
         chunk.received_at_us = monotonic_us();
-        received = port.read_fifo(chunk.data, sizeof(chunk.data));
-        if (received <= 0) {
-            if (received < 0 && running) {
-                s.receive_error(received);
-            }
-            return;
-        }
-        chunk.size = static_cast<uint8_t>(received);
+        chunk.size = size < sizeof(chunk.data) ? size : sizeof(chunk.data);
+        memcpy(chunk.data, data, chunk.size);
+        auto key = k_spin_lock(&s.rx_lock_);
         chunk.generation = s.generation_;
         chunk.sequence = ++s.sequence_;
-        const bool admitted = !discard && s.rx_.push(chunk);
+        k_spin_unlock(&s.rx_lock_, key);
+        const bool admitted = !discard && s.tx_.state() == EndpointState::running &&
+                              s.rx_.push(chunk);
         const auto used = s.rx_.used();
-        const auto key = k_spin_lock(&s.rx_lock_);
+        key = k_spin_lock(&s.rx_lock_);
         if (admitted) {
             s.consecutive_errors_ = 0;
         } else {
-            s.stats_.rx_dropped_bytes += received;
+            s.stats_.rx_dropped_bytes += chunk.size;
             ++s.generation_;
         }
         if (used > s.stats_.rx_high_water) {
             s.stats_.rx_high_water = used;
         }
         k_spin_unlock(&s.rx_lock_, key);
-    } while (received == sizeof(chunk.data));
+        data += chunk.size;
+        size -= chunk.size;
+    }
 }
 
 int UartEndpointStorage::start_driver()
@@ -74,10 +65,9 @@ int UartEndpointStorage::start_driver()
     ++generation_;
     sequence_ = 0;
     consecutive_errors_ = 0;
-    const int status = driver_.start(receive, this);
+    const int status = driver_.start(config_.backend, receive, receive_fault, this);
     if (status == 0) {
         tx_.open_session();
-        driver_.enable_rx();
     }
     return status;
 }
@@ -217,9 +207,15 @@ int UartEndpointStorage::send(void *context, TxQueue::Slot &slot)
 {
     auto &s = *static_cast<UartEndpointStorage *>(context);
     const auto &payload = *static_cast<const UartPayload *>(slot.payload);
-    return s.driver_.try_send(payload.data, payload.size, [](void *arg, int status) {
-        TxQueue::complete(*static_cast<TxQueue::Slot *>(arg),
-                          status == 0 ? TxOutcome::fifo_submitted : TxOutcome::failed, status);
+    return s.driver_.try_send(payload.data, payload.size, [](void *arg, drivers::UartTxResult result) {
+        TxOutcome outcome = TxOutcome::failed;
+        switch (result.outcome) {
+        case drivers::UartTxOutcome::fifo_submitted: outcome = TxOutcome::fifo_submitted; break;
+        case drivers::UartTxOutcome::sent: outcome = TxOutcome::sent; break;
+        case drivers::UartTxOutcome::cancelled: outcome = TxOutcome::cancelled; break;
+        case drivers::UartTxOutcome::failed: break;
+        }
+        TxQueue::complete(*static_cast<TxQueue::Slot *>(arg), outcome, result.status);
     }, &slot);
 }
 

@@ -7,33 +7,33 @@
 
 namespace robot::drivers {
 
-void ZephyrUart::on_interrupt(const device *port, void *context)
+UartRxFault ZephyrUart::rx_fault(int status, bool halted)
 {
-    auto &driver = *static_cast<ZephyrUart *>(context);
-    if (uart_irq_update(port) <= 0) {
-        return;
+    uint32_t flags = 0;
+    if (status > 0) {
+        if (status & UART_ERROR_OVERRUN) { flags |= uart_overrun; }
+        if (status & UART_ERROR_PARITY) { flags |= uart_parity; }
+        if (status & UART_ERROR_FRAMING) { flags |= uart_framing; }
+        if (status & UART_BREAK) { flags |= uart_break; }
+        if (status & UART_ERROR_NOISE) { flags |= uart_noise; }
     }
-    const int errors = uart_err_check(port);
-    const bool ready = uart_irq_rx_ready(port) > 0;
-    if (ready || errors > 0) {
-        driver.receive_(driver.receive_context_, driver, ready, errors > 0 ? errors : 0);
-    }
-    if (uart_irq_tx_ready(port) > 0 && driver.tx_remaining_ != 0) {
-        driver.send_fifo();
-    }
+    return {flags, status < 0 ? status : -EIO, halted};
 }
 
-bool ZephyrUart::can_retire_callbacks() const
+bool ZephyrUart::can_retire_callbacks(UartBackend backend) const
 {
     if (IS_ENABLED(CONFIG_SMP)) {
         return false;
     }
-    if (backend_ == UartBackend::direct_irq) {
-        return true;
+    if (platform_ == UartPlatform::stm32) {
+        // STM32 UART/DMA interrupts run on this CPU. A UART timeout work
+        // handler must also finish before the control thread can run.
+        return backend == UartBackend::interrupt ||
+               (CONFIG_SYSTEM_WORKQUEUE_PRIORITY < 0 &&
+                k_thread_priority_get(k_current_get()) >= CONFIG_SYSTEM_WORKQUEUE_PRIORITY);
     }
 #ifdef CONFIG_UART_EMUL
-    // The simulator's work item snapshots its callback and user_data.
-    // A cooperative worker above the control thread cannot be suspended there.
+    // The emulator may snapshot its callback before invoking it.
     return CONFIG_UART_EMUL_WORK_Q_PRIORITY < 0 &&
            k_thread_priority_get(k_current_get()) > CONFIG_UART_EMUL_WORK_Q_PRIORITY;
 #else
@@ -41,7 +41,7 @@ bool ZephyrUart::can_retire_callbacks() const
 #endif
 }
 
-int ZephyrUart::start(ReceiveReady receive, void *context)
+int ZephyrUart::start(UartBackend backend, Receive receive, ReceiveFault fault, void *context)
 {
     if (started_) {
         return -EALREADY;
@@ -49,39 +49,42 @@ int ZephyrUart::start(ReceiveReady receive, void *context)
     if (port_ == nullptr || !device_is_ready(port_)) {
         return -ENODEV;
     }
-    if (!can_retire_callbacks()) {
+    if (!can_retire_callbacks(backend)) {
         return -ENOTSUP;
     }
-    if (receive == nullptr) {
+    if (receive == nullptr || fault == nullptr) {
         return -EINVAL;
     }
     if (!claim_.acquire(port_)) {
         return -EBUSY;
     }
     receive_ = receive;
+    fault_ = fault;
     receive_context_ = context;
-    const int status = uart_irq_callback_user_data_set(port_, on_interrupt, this);
+    backend_ = backend;
+    int status = -ENOTSUP;
+    switch (backend_) {
+    case UartBackend::interrupt:
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+        status = start_interrupt();
+#endif
+        break;
+    case UartBackend::async_dma:
+#ifdef CONFIG_UART_ASYNC_API
+        status = start_async();
+#endif
+        break;
+    }
     if (status != 0) {
-        claim_.release();
+        // An Async startup failure can leave ownership pending if cleanup
+        // timed out. stop() must then finish the handoff before reuse.
+        if (!started_) {
+            claim_.release();
+        }
         return status;
     }
-    // Drain residual hardware RX with interrupts still disabled. Bound the
-    // work if the peer continues to transmit during a reset.
-    uint8_t discard;
-    for (unsigned i = 0; i < 1024; ++i) {
-        if (uart_poll_in(port_, &discard) != 0) {
-            break;
-        }
-    }
-    uart_err_check(port_);
     started_ = true;
     return 0;
-}
-
-void ZephyrUart::enable_rx()
-{
-    uart_irq_err_enable(port_);
-    uart_irq_rx_enable(port_);
 }
 
 int ZephyrUart::stop()
@@ -89,15 +92,23 @@ int ZephyrUart::stop()
     if (!started_) {
         return 0;
     }
-    if (!can_retire_callbacks()) {
+    if (!can_retire_callbacks(backend_)) {
         return -ENOTSUP;
     }
-    uart_irq_rx_disable(port_);
-    uart_irq_tx_disable(port_);
-    uart_irq_err_disable(port_);
-    const int status = uart_irq_callback_user_data_set(port_, nullptr, nullptr);
+    int status = -ENOTSUP;
+    switch (backend_) {
+    case UartBackend::interrupt:
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+        status = stop_interrupt();
+#endif
+        break;
+    case UartBackend::async_dma:
+#ifdef CONFIG_UART_ASYNC_API
+        status = stop_async();
+#endif
+        break;
+    }
     if (status == 0) {
-        tx_remaining_ = 0;
         started_ = false;
         claim_.release();
     }
@@ -112,31 +123,24 @@ int ZephyrUart::try_send(const uint8_t *data, size_t size, TransmitDone done, vo
     if (data == nullptr || size == 0 || done == nullptr) {
         return -EINVAL;
     }
-    tx_data_ = data;
-    tx_remaining_ = size;
+    if (tx_remaining_ != 0 || async_tx_size_ != 0) {
+        return -EAGAIN;
+    }
     tx_done_ = done;
     tx_context_ = context;
-    uart_irq_tx_enable(port_);
-    return 0;
-}
-
-void ZephyrUart::send_fifo()
-{
-    const int written = uart_fifo_fill(port_, tx_data_, tx_remaining_);
-    if (written > 0) {
-        tx_data_ += written;
-        tx_remaining_ -= written;
+    switch (backend_) {
+    case UartBackend::interrupt:
+#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+        return send_interrupt(data, size);
+#endif
+        break;
+    case UartBackend::async_dma:
+#ifdef CONFIG_UART_ASYNC_API
+        return send_async(data, size);
+#endif
+        break;
     }
-    if (written <= 0 || tx_remaining_ == 0) {
-        uart_irq_tx_disable(port_);
-        tx_remaining_ = 0;
-        tx_done_(tx_context_, written > 0 ? 0 : (written < 0 ? written : -EIO));
-    }
-}
-
-int ZephyrUart::read_fifo(uint8_t *data, size_t size)
-{
-    return uart_fifo_read(port_, data, size);
+    return -ENOTSUP;
 }
 
 } // namespace robot::drivers

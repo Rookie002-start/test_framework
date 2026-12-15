@@ -22,9 +22,9 @@ public:
 private:
     friend class UartEndpoint;
 
-    static void receive(void *context, drivers::ZephyrUart &port, bool ready, int errors);
+    static void receive(void *context, const uint8_t *data, size_t size, bool discard);
+    static void receive_fault(void *context, drivers::UartRxFault error);
     static int send(void *context, TxQueue::Slot &slot);
-    void receive_error(int errors);
     int start_driver();
     int stop_driver();
     int fault(int status);
@@ -32,7 +32,7 @@ private:
     drivers::ZephyrUart &driver_;
     TxQueue &tx_;
     RxQueue<UartChunk> rx_;
-    UartConfig config_{};
+    UartConfig config_{UartBackend::interrupt};
     k_spinlock rx_lock_{};
     UartStats stats_{};
     uint32_t generation_{};

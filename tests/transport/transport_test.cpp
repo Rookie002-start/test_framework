@@ -15,33 +15,41 @@ namespace {
 constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
 
 constexpr const device *uart2 = DEVICE_DT_GET(DT_NODELABEL(transport_uart2));
+constexpr const device *uart_async = DEVICE_DT_GET(DT_NODELABEL(transport_uart_async));
 constexpr const device *can_device = DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus));
 using robot::drivers::CanBackend;
-using robot::drivers::UartBackend;
+using robot::drivers::UartPlatform;
 
 constinit robot::drivers::ZephyrCan can_driver{can_device, CanBackend::cooperative_loopback};
 constinit robot::drivers::ZephyrCan can2_driver{
     DEVICE_DT_GET(DT_NODELABEL(transport_can2)), CanBackend::cooperative_loopback};
-constinit robot::drivers::ZephyrUart uart_driver{uart, UartBackend::cooperative_emulator};
-constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartBackend::cooperative_emulator};
+constinit robot::drivers::ZephyrUart uart_driver{uart, UartPlatform::cooperative_emulator};
+constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartPlatform::cooperative_emulator};
+constinit robot::drivers::UartDmaBuffers async_buffers{};
+constinit robot::drivers::ZephyrUart async_driver{
+    uart_async, UartPlatform::cooperative_emulator, {.buffers = &async_buffers}};
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 CanFrame can2_rx[2];
 CanRxRoute can_routes[]{{{0x123, 0x7ff, false}, can_rx}};
 CanRxRoute can2_routes[]{{{0x123, 0x7ff, false}, can2_rx}, CanRxRoute{{0x123, 0x7ff, false}}};
 UartChunk serial_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
 UartChunk serial2_rx[2];
+UartChunk async_rx[8];
 TxStorage<CanFrame> can_tx;
 TxStorage<CanFrame> can2_tx;
 TxStorage<UartPayload> serial_tx;
 TxStorage<UartPayload> serial2_tx;
+TxStorage<UartPayload> async_tx;
 CanEndpointStorage can_storage{can_driver, can_tx, can_routes};
 CanEndpointStorage can2_storage{can2_driver, can2_tx, can2_routes};
 UartEndpointStorage serial_storage{uart_driver, serial_tx, serial_rx};
 UartEndpointStorage serial2_storage{uart2_driver, serial2_tx, serial2_rx};
+UartEndpointStorage async_storage{async_driver, async_tx, async_rx};
 CanEndpoint can{can_storage};
 CanEndpoint can2{can2_storage};
 UartEndpoint serial{serial_storage};
 UartEndpoint serial2{serial2_storage};
+UartEndpoint async_serial{async_storage};
 
 constexpr unsigned requests_per_producer = 24;
 K_THREAD_STACK_ARRAY_DEFINE(producer_stacks, 2, 1024);
@@ -62,9 +70,10 @@ void *start_transports()
 {
     zassert_ok(can.start({.loopback = true}));
     zassert_ok(can2.start({.loopback = true}));
-    zassert_ok(serial.start());
-    zassert_ok(serial2.start());
-    static const ServiceEndpoint endpoints[]{can, can2, serial, serial2};
+    zassert_ok(serial.start(UartConfig{UartBackend::interrupt}));
+    zassert_ok(serial2.start(UartConfig{UartBackend::interrupt}));
+    zassert_ok(async_serial.start(UartConfig{UartBackend::async_dma}));
+    static const ServiceEndpoint endpoints[]{can, can2, serial, serial2, async_serial};
     zassert_ok(start_service(endpoints));
     return nullptr;
 }
@@ -76,9 +85,96 @@ void drain_completions(void *)
     while (can2.try_take_completion(completion)) {}
     while (serial.try_take_completion(completion)) {}
     while (serial2.try_take_completion(completion)) {}
+    while (async_serial.try_take_completion(completion)) {}
 }
 
 } // namespace
+
+ZTEST(transport, test_async_uart_requires_dma_resources)
+{
+    zassert_ok(serial2.stop());
+    // The emulator exposes Async API, but this adapter has no DMA resources.
+    zassert_equal(serial2.start(UartConfig{UartBackend::async_dma}), -ENOTSUP);
+    zassert_equal(serial2.state(), EndpointState::faulted);
+    zassert_ok(serial2.stop());
+    zassert_ok(serial2.start(UartConfig{UartBackend::interrupt}));
+}
+
+ZTEST(transport, test_async_uart_receives_offsets_across_buffers_and_restarts)
+{
+    uint8_t data[151];
+    for (size_t i = 0; i < sizeof(data); ++i) {
+        data[i] = static_cast<uint8_t>(i);
+    }
+    constexpr size_t first = 11;
+    zassert_equal(uart_emul_put_rx_data(uart_async, data, first), first);
+    UartChunk chunk{};
+    zassert_true(WAIT_FOR(async_serial.try_receive(chunk), 100000, k_msleep(1)));
+    zassert_equal(chunk.size, first);
+    zassert_mem_equal(chunk.data, data, first);
+    const auto session = chunk.session;
+    const auto generation = chunk.generation;
+
+    zassert_equal(uart_emul_put_rx_data(uart_async, data + first, sizeof(data) - first),
+                  sizeof(data) - first);
+    size_t received = first;
+    while (received < sizeof(data)) {
+        zassert_true(WAIT_FOR(async_serial.try_receive(chunk), 100000, k_msleep(1)));
+        zassert_true(chunk.size != 0 && chunk.size <= sizeof(data) - received);
+        zassert_equal(chunk.generation, generation);
+        zassert_mem_equal(chunk.data, data + received, chunk.size);
+        received += chunk.size;
+    }
+    zassert_false(async_serial.try_receive(chunk));
+    zassert_false(serial.try_receive(chunk));
+
+    zassert_ok(async_serial.stop());
+    zassert_ok(async_serial.start(UartConfig{UartBackend::async_dma}));
+    zassert_equal(uart_emul_put_rx_data(uart_async, data, 1), 1);
+    zassert_true(WAIT_FOR(async_serial.try_receive(chunk), 100000, k_msleep(1)));
+    zassert_not_equal(chunk.session, session);
+    zassert_not_equal(chunk.generation, generation);
+    zassert_equal(chunk.sequence, 1);
+}
+
+ZTEST(transport, test_async_uart_sends_copied_data_and_reports_abort)
+{
+    uint8_t payload[]{1, 5, 2, 6};
+    const uint8_t expected[]{1, 5, 2, 6};
+    auto request = async_serial.try_submit(payload, sizeof(payload));
+    zassert_equal(request.result, SubmitResult::accepted);
+    memset(payload, 0, sizeof(payload));
+    TxCompletion completion{};
+    zassert_true(WAIT_FOR(async_serial.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_true(completion.ticket == request.ticket);
+    zassert_equal(completion.outcome, TxOutcome::sent);
+    zassert_equal(uart_emul_get_tx_data(uart_async, payload, sizeof(payload)), sizeof(payload));
+    zassert_mem_equal(payload, expected, sizeof(payload));
+
+    unsigned aborts = 0;
+    uart_emul_callback_tx_data_ready_set(uart_async, [](const device *dev, size_t, void *ctx) {
+        auto &count = *static_cast<unsigned *>(ctx);
+        if (count++ == 0) {
+            zassert_ok(uart_tx_abort(dev));
+        }
+    }, &aborts);
+    const uint8_t large[64]{};
+    request = async_serial.try_submit(large, sizeof(large));
+    zassert_equal(request.result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(async_serial.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_true(completion.ticket == request.ticket);
+    zassert_equal(completion.outcome, TxOutcome::failed);
+    zassert_false(async_serial.try_take_completion(completion));
+    uart_emul_callback_tx_data_ready_set(uart_async, nullptr, nullptr);
+    zassert_equal(uart_emul_flush_tx_data(uart_async), 32);
+
+    request = async_serial.try_submit(expected, sizeof(expected));
+    zassert_equal(request.result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(async_serial.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_true(completion.ticket == request.ticket);
+    zassert_equal(completion.outcome, TxOutcome::sent);
+    uart_emul_flush_tx_data(uart_async);
+}
 
 ZTEST(transport, test_can_frame_boundaries_and_filter)
 {
@@ -266,7 +362,7 @@ ZTEST(transport, test_uart_stop_settles_active_and_queued_requests)
     zassert_equal(uart_emul_put_rx_data(uart2, &pending, 1), 1);
     zassert_ok(serial2.stop());
     zassert_equal(serial2.try_submit(payload, 1).result, SubmitResult::unavailable);
-    zassert_ok(serial2.start());
+    zassert_ok(serial2.start(UartConfig{UartBackend::interrupt}));
     zassert_false(serial2.try_receive(old));
 
     TxCompletion completion{};

@@ -1,13 +1,15 @@
 #include "communication/endpoint_setup.hpp"
+#include "drivers/uart/zephyr_uart_dt.hpp"
 
 #include <zephyr/device.h>
+#include <zephyr/linker/section_tags.h>
 #include <zephyr/logging/log.h>
 
 LOG_MODULE_REGISTER(robot);
 
 using namespace robot::communication;
 using robot::drivers::CanBackend;
-using robot::drivers::UartBackend;
+using robot::drivers::UartPlatform;
 
 #define ROBOT_HAS_CAN DT_NODE_HAS_STATUS(DT_CHOSEN(zephyr_canbus), okay)
 #define ROBOT_HAS_UART DT_NODE_HAS_STATUS(DT_ALIAS(robot_uart), okay)
@@ -25,8 +27,16 @@ CanEndpoint can{can_storage};
 #endif
 
 #if ROBOT_HAS_UART
+#ifdef CONFIG_ROBOT_UART_DMA
+__nocache constinit robot::drivers::UartDmaBuffers uart_dma{};
+constexpr auto uart_dma_resources = ROBOT_UART_DMA_RESOURCES(DT_ALIAS(robot_uart), uart_dma);
+constexpr auto uart_backend = UartBackend::async_dma;
+#else
+constexpr robot::drivers::UartDmaResources uart_dma_resources{};
+constexpr auto uart_backend = UartBackend::interrupt;
+#endif
 constinit robot::drivers::ZephyrUart uart_driver{
-    DEVICE_DT_GET(DT_ALIAS(robot_uart)), UartBackend::direct_irq};
+    DEVICE_DT_GET(DT_ALIAS(robot_uart)), UartPlatform::stm32, uart_dma_resources};
 UartChunk uart_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
 TxStorage<UartPayload> uart_tx;
 UartEndpointStorage uart_storage{uart_driver, uart_tx, uart_rx};
@@ -44,7 +54,7 @@ int main()
     }
 #endif
 #if ROBOT_HAS_UART
-    const int uart_status = uart.start();
+    const int uart_status = uart.start(UartConfig{uart_backend});
     if (uart_status != 0) {
         LOG_ERR("UART startup failed: %d", uart_status);
     }

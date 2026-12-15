@@ -1,11 +1,14 @@
 #pragma once
 
 #include "communication/submit_result.hpp"
+#include "drivers/uart/uart_types.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
 
 namespace robot::communication {
+
+using drivers::UartBackend;
 
 struct UartChunk {
     uint64_t received_at_us;
@@ -30,12 +33,15 @@ struct UartStats {
 };
 
 struct UartConfig {
+    explicit constexpr UartConfig(UartBackend selected) : backend(selected) {}
+
+    UartBackend backend;
     uint8_t consecutive_error_limit = 3;
     uint16_t recovery_interval_ms = 20;
     uint8_t recovery_attempts = 3;
 };
 
-inline constexpr size_t uart_tx_capacity = 128;
+inline constexpr size_t uart_tx_capacity = drivers::uart_payload_capacity;
 
 class UartEndpointStorage;
 struct ServiceEndpoint;
@@ -49,7 +55,7 @@ public:
 
     // Lifecycle methods belong to one control thread. recover() returns
     // -EAGAIN when another attempt can be made after the recovery interval.
-    int start(UartConfig config = {});
+    int start(UartConfig config);
     int stop();
     int recover();
     EndpointState state() const;

@@ -37,6 +37,19 @@ bash tests/transport_stm32f103/build_and_flash.sh --build-only
 
 移除 PA2 和 PA3 间的跳线后复位，可以确认 UART 项会报接收超时，同时 CAN 项可以独立完成。
 
+## USART2 Async/DMA 回环
+
+默认固件选择中断后端。DMA 版保留原接线，使用 DMA1 的发送通道 7 和接收通道 6。DMA 版也执行 IRQ 回环，并验证 DMA 发送中止后重启仍可正常收发。
+
+```sh
+west build -b stm32f103 -d /tmp/robot-transport-stm32-dma tests/transport_stm32f103 -- \
+  -DEXTRA_CONF_FILE="$PWD/boards/st/stm32f103/uart_dma.conf" \
+  -DEXTRA_DTC_OVERLAY_FILE="$PWD/boards/st/stm32f103/uart_dma.overlay"
+west flash -d /tmp/robot-transport-stm32-dma -r openocd --verify
+```
+
+常规应用也可使用相同配置片段和 overlay 构建。使用带数据缓存的平台时，板级组装需为收发缓冲选择 DMA 可访问的非缓存内存。
+
 ## 外部 CAN bus-off 台架
 
 外部总线测试使用同一套件的可选构建，需将 PB8/PB9 接到 CAN 收发器，并连接有正确终端和对端应答的独立 500 kbit/s 测试总线。夹具需要能在指定阶段制造发送位错误，并能恢复正常应答。

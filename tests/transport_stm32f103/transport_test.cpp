@@ -1,8 +1,10 @@
 #include "communication/endpoint_setup.hpp"
+#include "drivers/uart/zephyr_uart_dt.hpp"
 
 #include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/kernel.h>
+#include <zephyr/linker/section_tags.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/ztest.h>
 
@@ -14,10 +16,22 @@ constexpr uint32_t can_id = 0x123;
 constexpr int timeout_ms = 250;
 constinit robot::drivers::ZephyrCan can_driver{
     DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus)), robot::drivers::CanBackend::bxcan_irq};
+#ifdef CONFIG_ROBOT_UART_DMA
+__nocache constinit robot::drivers::UartDmaBuffers uart_dma{};
+constexpr auto uart_dma_resources = ROBOT_UART_DMA_RESOURCES(DT_ALIAS(robot_uart), uart_dma);
+constexpr auto uart_backend = UartBackend::async_dma;
+constexpr auto uart_tx_outcome = TxOutcome::sent;
+constexpr size_t uart_rx_depth = 16;
+#else
+constexpr robot::drivers::UartDmaResources uart_dma_resources{};
+constexpr auto uart_backend = UartBackend::interrupt;
+constexpr auto uart_tx_outcome = TxOutcome::fifo_submitted;
+constexpr size_t uart_rx_depth = CONFIG_ROBOT_UART_RX_QUEUE_DEPTH;
+#endif
 constinit robot::drivers::ZephyrUart uart_driver{
-    DEVICE_DT_GET(DT_ALIAS(robot_uart)), robot::drivers::UartBackend::direct_irq};
+    DEVICE_DT_GET(DT_ALIAS(robot_uart)), robot::drivers::UartPlatform::stm32, uart_dma_resources};
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
-UartChunk uart_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
+UartChunk uart_rx[uart_rx_depth];
 CanRxRoute routes[]{{{can_id, 0x7ff, false}, can_rx}};
 TxStorage<CanFrame> can_tx;
 TxStorage<UartPayload> uart_tx;
@@ -71,9 +85,9 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
     zassert_ok(can.stop());
 }
 
-ZTEST(transport_stm32f103, test_uart_pin_loopback)
+static void uart_pin_loopback(UartBackend backend, TxOutcome outcome)
 {
-    zassert_ok(serial.start(), "Could not start USART2");
+    zassert_ok(serial.start(UartConfig{backend}), "Could not start USART2");
 
     uint8_t sent[uart_tx_capacity];
     for (size_t index = 0; index < sizeof(sent); ++index) {
@@ -100,19 +114,62 @@ ZTEST(transport_stm32f103, test_uart_pin_loopback)
         received += chunk.size;
     }
 
+    TxCompletion completion{};
+    zassert_true(WAIT_FOR(serial.try_take_completion(completion), timeout_ms * 1000, k_msleep(1)));
+    zassert_equal(completion.outcome, outcome);
     const auto after = serial.snapshot_stats();
-    zassert_equal(after.tx.fifo_submitted - before.tx.fifo_submitted, 1,
-                  "USART2 TX did not submit the entire buffer");
     zassert_equal(after.tx.failed, before.tx.failed, "USART2 TX reported an error");
     zassert_equal(after.rx_errors, before.rx_errors, "USART2 RX reported a line error");
     zassert_equal(after.rx_dropped_bytes, before.rx_dropped_bytes, "USART2 RX dropped bytes");
     zassert_equal(received, sizeof(sent), "USART2 RX timed out at %zu/%zu bytes. Check PA2-PA3.",
                   received, sizeof(sent));
-    TxCompletion completion{};
-    zassert_true(serial.try_take_completion(completion));
-    zassert_equal(completion.outcome, TxOutcome::fifo_submitted);
     zassert_ok(serial.stop());
 }
+
+ZTEST(transport_stm32f103, test_uart_pin_loopback)
+{
+    uart_pin_loopback(uart_backend, uart_tx_outcome);
+}
+
+#ifdef CONFIG_ROBOT_UART_DMA
+ZTEST(transport_stm32f103, test_uart_interrupt_pin_loopback)
+{
+    uart_pin_loopback(UartBackend::interrupt, TxOutcome::fifo_submitted);
+}
+
+ZTEST(transport_stm32f103, test_uart_dma_abort_and_restart)
+{
+    const UartConfig config{UartBackend::async_dma};
+    zassert_ok(serial.start(config));
+    uint8_t bytes[uart_tx_capacity]{};
+    const auto aborted = serial.try_submit(bytes, sizeof(bytes));
+    zassert_equal(aborted.result, SubmitResult::accepted);
+    UartChunk chunk{};
+    zassert_true(WAIT_FOR(serial.try_receive(chunk), timeout_ms * 1000, k_msleep(1)));
+    zassert_ok(serial.stop());
+
+    TxCompletion completion{};
+    zassert_true(serial.try_take_completion(completion));
+    zassert_true(completion.ticket == aborted.ticket);
+    zassert_not_equal(completion.submitted_at_us, 0);
+    zassert_equal(completion.outcome, TxOutcome::cancelled);
+    zassert_false(serial.try_take_completion(completion));
+
+    zassert_ok(serial.start(config));
+    constexpr uint8_t marker[]{0xca, 0xfe, 0x53};
+    const auto reopened = serial.try_submit(marker, sizeof(marker));
+    zassert_equal(reopened.result, SubmitResult::accepted);
+    zassert_not_equal(reopened.ticket.session, aborted.ticket.session);
+    zassert_true(WAIT_FOR(serial.try_take_completion(completion), timeout_ms * 1000, k_msleep(1)));
+    zassert_true(completion.ticket == reopened.ticket);
+    zassert_equal(completion.outcome, TxOutcome::sent);
+    zassert_true(WAIT_FOR(serial.try_receive(chunk), timeout_ms * 1000, k_msleep(1)));
+    zassert_equal(chunk.size, sizeof(marker));
+    zassert_equal(chunk.session, reopened.ticket.session);
+    zassert_mem_equal(chunk.data, marker, sizeof(marker));
+    zassert_ok(serial.stop());
+}
+#endif
 
 #ifdef ROBOT_TEST_CAN_BUS_OFF
 namespace {

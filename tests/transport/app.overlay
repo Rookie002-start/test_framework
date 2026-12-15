@@ -19,4 +19,12 @@
 		compatible = "zephyr,can-loopback";
 		status = "okay";
 	};
+	transport_uart_async: transport-uart-async {
+		compatible = "zephyr,uart-emul";
+		status = "okay";
+		current-speed = <115200>;
+		rx-fifo-size = <256>;
+		tx-fifo-size = <32>;
+		latch-buffer-size = <32>;
+	};
 };
