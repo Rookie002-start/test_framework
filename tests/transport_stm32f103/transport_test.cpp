@@ -1,5 +1,6 @@
 #include "communication/endpoint_setup.hpp"
 
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
@@ -111,6 +112,100 @@ ZTEST(transport_stm32f103, test_uart_pin_loopback)
     zassert_true(serial.try_take_completion(completion));
     zassert_equal(completion.outcome, TxOutcome::fifo_submitted);
     zassert_ok(serial.stop());
+}
+
+#ifdef ROBOT_TEST_CAN_BUS_OFF
+namespace {
+
+bool completion_for(TxTicket ticket, TxCompletion &completion)
+{
+    while (can.try_take_completion(completion)) {
+        if (completion.ticket == ticket) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+ZTEST(transport_stm32f103, test_x_external_can_bus_off_recovery)
+{
+    zassert_ok(can.start({.recovery_interval_ms = 100, .recovery_attempts = 200}),
+               "Could not start CAN1 in normal mode");
+    constexpr CanFrame probe{.id = 0x456, .size = 1, .data = {0xb0}};
+    const auto before = can.snapshot_stats();
+    TxCompletion completion{};
+    const auto baseline = can.try_submit(probe);
+    zassert_equal(baseline.result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(completion_for(baseline.ticket, completion), 3000000, k_msleep(1)),
+                 "No CAN peer acknowledged the baseline probe at 500 kbit/s");
+    zassert_equal(completion.outcome, TxOutcome::sent);
+
+    printk("BUS_OFF_INJECT: enable fault injection on CAN ID 0x456\n");
+    const auto injection_deadline = k_uptime_get() + 30000;
+    while (can.state() == EndpointState::running && k_uptime_get() < injection_deadline) {
+        can.try_submit(probe);
+        while (can.try_take_completion(completion)) {
+        }
+        k_msleep(10);
+    }
+    zassert_equal(can.state(), EndpointState::recovering, "CAN1 did not enter recovery");
+    zassert_true(can.snapshot_stats().bus_off > before.bus_off, "No hardware bus-off event");
+    zassert_equal(can.try_submit(probe).result, SubmitResult::unavailable);
+
+    printk("BUS_OFF_RESTORE: disable fault injection and resume ACKs\n");
+    const auto recovery_deadline = k_uptime_get() + 22000;
+    int recovered;
+    do {
+        recovered = can.recover();
+        if (recovered == -EAGAIN) {
+            k_msleep(10);
+        }
+    } while (recovered == -EAGAIN && k_uptime_get() < recovery_deadline);
+    zassert_ok(recovered, "CAN1 exhausted the recovery budget");
+    zassert_equal(can.state(), EndpointState::running);
+    zassert_equal(can.snapshot_stats().tx.recoveries, before.tx.recoveries + 1);
+
+    auto post_recovery = probe;
+    post_recovery.data[0] = 0xb1;
+    const auto final = can.try_submit(post_recovery);
+    zassert_equal(final.result, SubmitResult::accepted);
+    zassert_not_equal(final.ticket.session, baseline.ticket.session);
+    zassert_true(WAIT_FOR(completion_for(final.ticket, completion), 3000000, k_msleep(1)),
+                 "No peer ACK for the post-recovery probe");
+    zassert_equal(completion.outcome, TxOutcome::sent);
+
+    printk("BUS_OFF_RX_CHECK: send standard CAN frame 0x123#A5\n");
+    CanFrame received{};
+    zassert_true(WAIT_FOR(can.try_receive(received) && received.size == 1 &&
+                              received.data[0] == 0xa5,
+                          5000000, k_msleep(1)), "No external RX after CAN recovery");
+    zassert_equal(received.session, final.ticket.session);
+    printk("CAN bus-off events=%u recoveries=%u\n", can.snapshot_stats().bus_off - before.bus_off,
+           can.snapshot_stats().tx.recoveries - before.tx.recoveries);
+    zassert_ok(can.stop());
+}
+#endif
+
+ZTEST(transport_stm32f103, test_zz_service_stack_watermark)
+{
+    k_tid_t service = nullptr;
+    k_thread_foreach([](const k_thread *thread, void *context) {
+        const char *name = k_thread_name_get(const_cast<k_thread *>(thread));
+        if (name != nullptr && strcmp(name, "transport_service") == 0) {
+            *static_cast<k_tid_t *>(context) = const_cast<k_thread *>(thread);
+        }
+    }, &service);
+    zassert_not_null(service);
+
+    size_t unused = 0;
+    zassert_ok(k_thread_stack_space_get(service, &unused));
+    const size_t capacity = service->stack_info.size;
+    zassert_true(unused <= capacity);
+    printk("transport_service stack used=%zu capacity=%zu unused=%zu bytes\n",
+           capacity - unused, capacity, unused);
+    zassert_true(unused > 0 && unused < capacity);
 }
 
 ZTEST_SUITE(transport_stm32f103, nullptr, setup, nullptr, nullptr, nullptr);

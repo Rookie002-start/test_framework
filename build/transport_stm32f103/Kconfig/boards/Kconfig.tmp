@@ -1,2 +1,0 @@
-# Load Zephyr board Kconfig descriptions.
-osource "/home/rookie/ZephyrProject/projects/zephyr_robot/boards/st/stm32f103/Kconfig"
