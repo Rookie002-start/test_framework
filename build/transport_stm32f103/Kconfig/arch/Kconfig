@@ -1,0 +1,12 @@
+# Load Zephyr Arch Kconfig descriptions.
+osource "/home/rookie/zephyrproject/zephyr/arch/rx/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/x86/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/xtensa/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/sparc/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/riscv/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/posix/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/openrisc/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/mips/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/arm64/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/arm/Kconfig"
+osource "/home/rookie/zephyrproject/zephyr/arch/arc/Kconfig"

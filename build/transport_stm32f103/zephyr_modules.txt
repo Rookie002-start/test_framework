@@ -1,0 +1,2 @@
+"cmsis":"/home/rookie/zephyrproject/modules/hal/cmsis":"${ZEPHYR_CMSIS_CMAKE_DIR}"
+"hal_stm32":"/home/rookie/zephyrproject/modules/hal/stm32":"/home/rookie/zephyrproject/modules/hal/stm32"

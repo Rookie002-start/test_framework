@@ -1,0 +1,8 @@
+/* Keep disconnected RX pins at their recessive/idle level. */
+&can_rx_remap1_pb8 {
+	bias-pull-up;
+};
+
+&usart2_rx_pa3 {
+	bias-pull-up;
+};

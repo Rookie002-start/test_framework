@@ -1,0 +1,10 @@
+/ {
+	transport_uart: transport-uart {
+		compatible = "zephyr,uart-emul";
+		status = "okay";
+		current-speed = <115200>;
+		rx-fifo-size = <1024>;
+		tx-fifo-size = <256>;
+		latch-buffer-size = <32>;
+	};
+};

@@ -1,0 +1,9 @@
+type: mcu
+arch: arm
+ram: 20
+flash: 64
+toolchain:
+  - zephyr
+supported:
+  - can
+  - uart

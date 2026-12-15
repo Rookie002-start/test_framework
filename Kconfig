@@ -1,0 +1,23 @@
+mainmenu "Zephyr Robot"
+
+source "Kconfig.zephyr"
+
+menu "Robot communication"
+
+config ROBOT_CAN_RX_QUEUE_DEPTH
+	int "Classic CAN receive queue depth"
+	range 1 256
+	default 16
+	help
+	  Number of received frames retained for the consumer. New frames are
+	  dropped and counted when the queue is full.
+
+config ROBOT_UART_RX_QUEUE_DEPTH
+	int "UART receive queue depth"
+	range 1 256
+	default 16
+	help
+	  Number of UART chunks retained for the consumer. Each chunk holds up
+	  to 32 bytes. Overflow is counted and marks a discontinuity in the stream.
+
+endmenu

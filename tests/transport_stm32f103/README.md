@@ -1,0 +1,37 @@
+# STM32F103C8T6 阶段 2 实板验收
+
+本测试固件使用项目的 CAN 和 UART 端点，每次复位后执行一轮，由 USART1 输出 Ztest 的通过或失败结果。
+
+## 接线
+
+| 用途 | 接线 |
+| --- | --- |
+| CMSIS-DAP 烧录 | SWDIO 接 PA13，SWCLK 接 PA14，GND 共地。烧录器若有 VTref 输入，将其接至板上 3.3 V。BOOT0 置低。 |
+| 查看测试结果 | 3.3 V USB 转串口的 RX 接 PA9（USART1 TX），GND 共地，终端设置为 115200 8N1。只读日志时接这两根线即可。 |
+| USART2 实物回环 | 用跳线短接 PA2（TX）和 PA3（RX），波特率为 115200。 |
+| CAN1 芯片内部回环 | PB8 和 PB9 留空。bxCAN 在控制器内部把发出的帧送回接收路径。 [ST RM0008 §24.5.2](https://www.st.com/resource/en/reference_manual/cd00171190.pdf#page=659) |
+
+## 构建与烧录
+
+在 Zephyr 环境中，从项目根目录运行脚本，构建成功后会通过 CMSIS-DAP 烧录并校验。
+
+```sh
+bash tests/transport_stm32f103/build_and_flash.sh
+```
+
+只构建时加 `--build-only`。固件默认生成到 `build/transport_stm32f103/zephyr/`，可用 `ROBOT_TEST_BUILD_DIR` 指定其他构建目录。
+
+```sh
+bash tests/transport_stm32f103/build_and_flash.sh --build-only
+```
+
+## 判定结果
+
+打开串口终端后复位板子，查看两项测试各自的 `PASS` 或 `FAIL` 以及最后的汇总。
+
+| 测试 | 通过条件 |
+| --- | --- |
+| `can_internal_loopback` | 收回两帧标准报文，核对 ID、帧格式、长度和负载，确认两帧均已发送完成且未丢帧。 |
+| `uart_pin_loopback` | 从 PA2 发出 128 个测试字节，经跳线从 PA3 收回，逐字节比对，并核对发送完成提交、接收错误和丢字节统计。 |
+
+移除 PA2 和 PA3 间的跳线后复位，可以确认 UART 项会报接收超时，同时 CAN 项可以独立完成。CAN 总线接线、收发器和对端应答仍需接入外部总线后验收。

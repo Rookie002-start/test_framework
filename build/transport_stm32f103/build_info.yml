@@ -1,0 +1,51 @@
+cmake:
+  application:
+    configuration-dir: '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103'
+    source-dir: '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103'
+  board:
+    name: 'stm32f103'
+    path:
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/boards/st/stm32f103'
+    qualifiers: 'stm32f103xb'
+    revision: ''
+  devicetree:
+    bindings-dirs:
+     - '/home/rookie/zephyrproject/zephyr/dts/bindings'
+    files:
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/boards/st/stm32f103/stm32f103.dts'
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103/app.overlay'
+    include-dirs:
+     - '/home/rookie/zephyrproject/modules/hal/stm32/dts'
+     - '/home/rookie/zephyrproject/zephyr/include'
+     - '/home/rookie/zephyrproject/zephyr/include/zephyr'
+     - '/home/rookie/zephyrproject/zephyr/dts/common'
+     - '/home/rookie/zephyrproject/zephyr/dts/vendor'
+     - '/home/rookie/zephyrproject/zephyr/dts/rx'
+     - '/home/rookie/zephyrproject/zephyr/dts/x86'
+     - '/home/rookie/zephyrproject/zephyr/dts/xtensa'
+     - '/home/rookie/zephyrproject/zephyr/dts/sparc'
+     - '/home/rookie/zephyrproject/zephyr/dts/riscv'
+     - '/home/rookie/zephyrproject/zephyr/dts/posix'
+     - '/home/rookie/zephyrproject/zephyr/dts/arm64'
+     - '/home/rookie/zephyrproject/zephyr/dts/arm'
+     - '/home/rookie/zephyrproject/zephyr/dts/arc'
+     - '/home/rookie/zephyrproject/zephyr/dts'
+    user-files:
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103/app.overlay'
+  kconfig:
+    files:
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/boards/st/stm32f103/stm32f103_defconfig'
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103/prj.conf'
+    user-files:
+     - '/home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103/prj.conf'
+  toolchain:
+    name: 'zephyr'
+    path: '/home/rookie/zephyrproject/zephyr-sdk-1.0.1'
+  zephyr:
+    version: '4.4.1'
+    zephyr-base: '/home/rookie/zephyrproject/zephyr'
+version: '0.1.0'
+west:
+  command: '/home/rookie/zephyrproject/.venv/bin/west build -b stm32f103 -d /home/rookie/ZephyrProject/projects/zephyr_robot/build/transport_stm32f103 /home/rookie/ZephyrProject/projects/zephyr_robot/tests/transport_stm32f103 -- -DUSER_CACHE_DIR=/home/rookie/ZephyrProject/projects/zephyr_robot/build/transport_stm32f103/.cache -DZEPHYR_MODULES=/home/rookie/zephyrproject/modules/hal/cmsis;/home/rookie/zephyrproject/modules/hal/stm32'
+  topdir: '/home/rookie'
+  version: '1.5.0'

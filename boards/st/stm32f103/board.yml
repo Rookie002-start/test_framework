@@ -1,0 +1,6 @@
+board:
+  name: stm32f103
+  full_name: STM32F103C8T6
+  vendor: st
+  socs:
+    - name: stm32f103xb

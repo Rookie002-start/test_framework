@@ -1,0 +1,10 @@
+tests:
+  zephyr_robot.transport.stm32f103:
+    platform_allow:
+      - stm32f103
+    harness: ztest
+    harness_config:
+      fixture: uart_loopback
+    tags:
+      - can
+      - uart
