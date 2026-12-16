@@ -10,8 +10,11 @@ extern const CanRxRegistration _robot_can2_rx_list_start[], _robot_can2_rx_list_
 struct CanRxRegistry {
     const CanRxRegistration *const first;
     const CanRxRegistration *const last;
+    k_mutex &callback_lock;
     atomic_ptr_t owner{};
+    atomic_t callback_generation{};
 
+    static void notify(void *, void *, void *);
     const CanRxRegistration *begin() const { return first; }
     const CanRxRegistration *end() const { return last; }
     bool contains(const CanRxRegistration &registration) const
@@ -27,10 +30,24 @@ struct CanRxRegistry {
 
 namespace {
 
+K_MUTEX_DEFINE(can1_callback_lock);
+K_MUTEX_DEFINE(can2_callback_lock);
+
 constinit CanRxRegistry registries[]{
-    {_robot_can1_rx_list_start, _robot_can1_rx_list_end},
-    {_robot_can2_rx_list_start, _robot_can2_rx_list_end},
+    {_robot_can1_rx_list_start, _robot_can1_rx_list_end, can1_callback_lock},
+    {_robot_can2_rx_list_start, _robot_can2_rx_list_end, can2_callback_lock},
 };
+
+struct CanRxNotification {
+    CanRxRegistry *registry;
+    atomic_val_t generation;
+    CanFrame frame;
+};
+
+K_MSGQ_DEFINE(can_rx_notifications, sizeof(CanRxNotification),
+              CONFIG_ROBOT_CAN_CALLBACK_QUEUE_DEPTH, alignof(CanRxNotification));
+K_THREAD_DEFINE(can_rx_notifier, CONFIG_ROBOT_CAN_CALLBACK_STACK_SIZE, CanRxRegistry::notify,
+                nullptr, nullptr, nullptr, K_PRIO_PREEMPT(CONFIG_NUM_PREEMPT_PRIORITIES - 1), 0, 0);
 
 bool usable(CanState state)
 {
@@ -38,6 +55,33 @@ bool usable(CanState state)
 }
 
 } // namespace
+
+void CanRxRegistry::notify(void *, void *, void *)
+{
+    CanRxNotification pending{};
+    for (;;) {
+        k_msgq_get(&can_rx_notifications, &pending, K_FOREVER);
+        auto &registry = *pending.registry;
+        // Hold the lifecycle gate across user code so a successful stop can
+        // retire the owner and its user_data. No receive-side locks are held.
+        ControlLock lock(registry.callback_lock, K_FOREVER);
+        if (pending.generation != atomic_get(&registry.callback_generation)) {
+            continue;
+        }
+        const auto *storage = static_cast<CanEndpointStorage *>(atomic_ptr_get(&registry.owner));
+        if (storage == nullptr) {
+            continue;
+        }
+        for (const auto &entry : registry) {
+            if (storage->tx_.state() != EndpointState::running) {
+                break;
+            }
+            if (entry.callback && entry.matches(pending.frame)) {
+                entry.callback(pending.frame, entry.user_data);
+            }
+        }
+    }
+}
 
 CanEndpointStorage::CanEndpointStorage(drivers::ZephyrCan &driver, TxQueue &tx, CanBus bus)
     : driver_(driver), tx_(tx), registry_(registries[static_cast<size_t>(bus)])
@@ -64,13 +108,17 @@ void CanEndpointStorage::receive(void *context, const CanFrame *frame)
     CanFrame sample = *frame;
     sample.session = session;
     sample.sequence = sequence;
+    bool notify = false;
     // Every matching registration gets the same sample and sequence number.
     for (const auto &entry : s.registry_) {
-        const auto filter = entry.filter;
-        if (sample.extended != filter.extended || ((sample.id ^ filter.id) & filter.mask) != 0) {
+        if (!entry.matches(sample)) {
             continue;
         }
-        auto &route = entry.route;
+        notify |= entry.callback != nullptr;
+        if (entry.route == nullptr) {
+            continue;
+        }
+        auto &route = *entry.route;
         if (route.latest_only_) {
             key = k_spin_lock(&s.rx_lock_);
             if (route.has_latest_) {
@@ -93,6 +141,15 @@ void CanEndpointStorage::receive(void *context, const CanFrame *frame)
             route.stats_.high_water = used;
         }
         k_spin_unlock(&s.rx_lock_, key);
+    }
+    if (notify) {
+        const CanRxNotification pending{&s.registry_, atomic_get(&s.registry_.callback_generation),
+                                        sample};
+        if (k_msgq_put(&can_rx_notifications, &pending, K_NO_WAIT) != 0) {
+            key = k_spin_lock(&s.rx_lock_);
+            ++s.stats_.rx_callback_dropped;
+            k_spin_unlock(&s.rx_lock_, key);
+        }
     }
 }
 
@@ -146,7 +203,10 @@ void CanEndpointStorage::clear_rx()
 {
     const auto key = k_spin_lock(&rx_lock_);
     for (const auto &entry : registry_) {
-        auto &route = entry.route;
+        if (entry.route == nullptr) {
+            continue;
+        }
+        auto &route = *entry.route;
         if (route.latest_only_) {
             route.has_latest_ = false;
         } else {
@@ -154,6 +214,7 @@ void CanEndpointStorage::clear_rx()
         }
     }
     rx_sequence_ = 0;
+    atomic_inc(&registry_.callback_generation);
     k_spin_unlock(&rx_lock_, key);
 }
 
@@ -167,6 +228,9 @@ int CanEndpointStorage::fault(int status)
 
 int CanEndpoint::start(CanConfig config)
 {
+    if (k_current_get() == can_rx_notifier) {
+        return -EDEADLK;
+    }
     auto &s = storage_;
     ControlLock lock(s.tx_.control, K_MSEC(CONFIG_ROBOT_STOP_TIMEOUT_MS));
     if (!lock) {
@@ -184,7 +248,7 @@ int CanEndpoint::start(CanConfig config)
     for (const auto &entry : s.registry_) {
         const auto filter = entry.filter;
         const auto limit = can_id_limit(filter.extended);
-        if (entry.route.latest_only_ && filter.mask != limit) {
+        if (entry.route && entry.route->latest_only_ && filter.mask != limit) {
             return s.fault(-EINVAL);
         }
         const size_t format = filter.extended;
@@ -225,6 +289,9 @@ int CanEndpoint::start(CanConfig config)
 
 int CanEndpoint::stop()
 {
+    if (k_current_get() == can_rx_notifier) {
+        return -EDEADLK;
+    }
     auto &s = storage_;
     if (state() == EndpointState::stopped) {
         return 0;
@@ -240,17 +307,19 @@ int CanEndpoint::stop()
     }
     const bool owned = atomic_ptr_get(&s.registry_.owner) == &s;
     if (owned) {
+        ControlLock callbacks(s.registry_.callback_lock, K_MSEC(CONFIG_ROBOT_STOP_TIMEOUT_MS));
+        if (!callbacks) {
+            return s.fault(-ETIMEDOUT);
+        }
         const int status = s.driver_.stop();
         if (status != 0) {
             return s.fault(status);
         }
         s.clear_rx();
+        atomic_ptr_set(&s.registry_.owner, nullptr);
     }
     const auto key = k_spin_lock(&s.rx_lock_);
     s.report_state(CanState::stopped, 0, 0);
-    if (owned) {
-        atomic_ptr_set(&s.registry_.owner, nullptr);
-    }
     k_spin_unlock(&s.rx_lock_, key);
     s.tx_.finish_stopped(TxOutcome::cancelled, -ECANCELED);
     return 0;
@@ -258,6 +327,9 @@ int CanEndpoint::stop()
 
 int CanEndpoint::recover()
 {
+    if (k_current_get() == can_rx_notifier) {
+        return -EDEADLK;
+    }
     auto &s = storage_;
     ControlLock lock(s.tx_.control, K_NO_WAIT);
     if (!lock) {
@@ -279,6 +351,10 @@ int CanEndpoint::recover()
         link = s.refresh_link();
     }
     if (usable(link) && !s.tx_.in_flight()) {
+        ControlLock callbacks(s.registry_.callback_lock, K_NO_WAIT);
+        if (!callbacks) {
+            return -EAGAIN;
+        }
         s.clear_rx();
         if (s.tx_.resume(faults)) {
             s.attempts_ = 0;
@@ -321,11 +397,11 @@ bool CanEndpoint::try_take_completion(TxCompletion &completion)
 bool CanEndpoint::try_receive(CanFrame &frame, const CanRxRegistration &registration)
 {
     auto &s = storage_;
-    if (!s.registry_.contains(registration) || registration.route.latest_only_) {
+    if (!s.registry_.contains(registration) || !registration.route || registration.route->latest_only_) {
         return false;
     }
     const auto key = k_spin_lock(&s.rx_lock_);
-    const bool available = state() == EndpointState::running && registration.route.fifo_.pop(frame) &&
+    const bool available = state() == EndpointState::running && registration.route->fifo_.pop(frame) &&
                            frame.session == s.tx_.session();
     k_spin_unlock(&s.rx_lock_, key);
     return available;
@@ -334,11 +410,11 @@ bool CanEndpoint::try_receive(CanFrame &frame, const CanRxRegistration &registra
 bool CanEndpoint::read_latest(const CanRxRegistration &registration, CanFrame &frame)
 {
     auto &s = storage_;
-    if (!s.registry_.contains(registration) || !registration.route.latest_only_) {
+    if (!s.registry_.contains(registration) || !registration.route || !registration.route->latest_only_) {
         return false;
     }
     const auto key = k_spin_lock(&s.rx_lock_);
-    const auto &route = registration.route;
+    const auto &route = *registration.route;
     const bool available = state() == EndpointState::running && route.has_latest_ &&
                            route.latest_.session == s.tx_.session();
     if (available) {
@@ -361,13 +437,13 @@ CanStats CanEndpoint::snapshot_stats() const
 bool CanEndpoint::snapshot_route_stats(const CanRxRegistration &registration, CanRouteStats &stats) const
 {
     auto &s = storage_;
-    if (!s.registry_.contains(registration)) {
+    if (!s.registry_.contains(registration) || !registration.route) {
         return false;
     }
     const auto key = k_spin_lock(&s.rx_lock_);
     const bool owned = atomic_ptr_get(&s.registry_.owner) == &s;
     if (owned) {
-        stats = registration.route.stats_;
+        stats = registration.route->stats_;
     }
     k_spin_unlock(&s.rx_lock_, key);
     return owned;

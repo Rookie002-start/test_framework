@@ -33,6 +33,19 @@ constinit robot::drivers::ZephyrUart uart_driver{
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 UartChunk uart_rx[uart_rx_depth];
 CAN_RX_REGISTER(can1, can_rx_route, can_id, 0x7ff, false, can_rx);
+K_SEM_DEFINE(can_callback_ready, 0, 1);
+CanFrame can_callback_frame;
+
+void record_can_frame(const CanFrame &frame, void *user_data)
+{
+    if (!k_is_in_isr()) {
+        *static_cast<CanFrame *>(user_data) = frame;
+        k_sem_give(&can_callback_ready);
+    }
+}
+
+CAN_RX_REGISTER_CALLBACK(can1, can_callback_route, can_id, 0x7ff, false, record_can_frame,
+                         &can_callback_frame);
 TxStorage<CanFrame> can_tx;
 TxStorage<UartPayload> uart_tx;
 CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
@@ -70,6 +83,11 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
         zassert_equal(received.extended, sent.extended, "CAN frame format differs");
         zassert_equal(received.size, sent.size, "CAN payload length differs");
         zassert_mem_equal(received.data, sent.data, sent.size, "CAN payload differs");
+        zassert_ok(k_sem_take(&can_callback_ready, K_MSEC(timeout_ms)), "CAN callback timed out");
+        zassert_equal(can_callback_frame.session, received.session);
+        zassert_equal(can_callback_frame.sequence, received.sequence);
+        zassert_equal(can_callback_frame.size, received.size);
+        zassert_mem_equal(can_callback_frame.data, received.data, received.size);
     }
 
     zassert_true(WAIT_FOR(can.snapshot_stats().tx.sent - before.tx.sent == ARRAY_SIZE(frames),

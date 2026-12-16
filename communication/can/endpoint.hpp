@@ -14,6 +14,7 @@ struct CanStats {
     TxStats tx;
     uint32_t rx_dropped;
     uint32_t rx_invalid;
+    uint32_t rx_callback_dropped;
     uint32_t latest_overwritten;
     uint32_t bus_off;
     uint32_t warnings;
@@ -49,6 +50,7 @@ public:
     // Lifecycle methods belong to one control thread. recover() makes one
     // bounded attempt and returns -EAGAIN while its retry budget remains.
     // Stop successfully before destroying the endpoint's driver or storage.
+    // Lifecycle calls from the CAN notification thread return -EDEADLK.
     int start(CanConfig config = {});
     int stop();
     int recover();

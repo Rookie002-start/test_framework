@@ -54,6 +54,67 @@ UartEndpoint serial{serial_storage};
 UartEndpoint serial2{serial2_storage};
 UartEndpoint async_serial{async_storage};
 
+K_SEM_DEFINE(callback_exact_ready, 0, 1);
+K_SEM_DEFINE(callback_masked_ready, 0, 1);
+K_SEM_DEFINE(callback_extended_ready, 0, 1);
+K_SEM_DEFINE(callback_paused, 0, 1);
+K_SEM_DEFINE(callback_release, 0, 1);
+
+struct CallbackProbe {
+    k_sem &ready;
+    CanFrame frame{};
+    k_tid_t thread{};
+    bool in_isr{};
+};
+
+CallbackProbe callback_exact{callback_exact_ready};
+CallbackProbe callback_masked{callback_masked_ready};
+CallbackProbe callback_extended{callback_extended_ready};
+
+void record_frame(const CanFrame &frame, void *user_data)
+{
+    auto &probe = *static_cast<CallbackProbe *>(user_data);
+    probe.in_isr = k_is_in_isr();
+    k_msleep(1);
+    probe.frame = frame;
+    probe.thread = k_current_get();
+    k_sem_give(&probe.ready);
+}
+
+struct BlockingCallback {
+    CanEndpoint &endpoint;
+    atomic_t calls{};
+    int stop_status{};
+};
+
+BlockingCallback blocking_callback{can2};
+
+void pause_first_callback(const CanFrame &, void *user_data)
+{
+    auto &probe = *static_cast<BlockingCallback *>(user_data);
+    if (atomic_inc(&probe.calls) == 0) {
+        probe.stop_status = probe.endpoint.stop();
+        k_sem_give(&callback_paused);
+        k_sem_take(&callback_release, K_FOREVER);
+    }
+}
+
+CAN_RX_REGISTER(can2, callback_latest, 0x128, 0x7ff, false);
+CAN_RX_REGISTER_CALLBACK(can2, exact_callback, 0x128, 0x7ff, false, record_frame, &callback_exact);
+CAN_RX_REGISTER_CALLBACK(can2, masked_callback, 0x128, 0x7fe, false, record_frame, &callback_masked);
+CAN_RX_REGISTER_CALLBACK(can2, extended_callback, 0x128, 0x1fffffff, true, record_frame,
+                         &callback_extended);
+CAN_RX_REGISTER_CALLBACK(can2, paused_callback, 0x12c, 0x7ff, false, pause_first_callback,
+                         &blocking_callback);
+
+void send_can2(const CanFrame &frame)
+{
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    TxCompletion completion{};
+    zassert_true(WAIT_FOR(can2.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_equal(completion.outcome, TxOutcome::sent);
+}
+
 constexpr unsigned requests_per_producer = 24;
 K_THREAD_STACK_ARRAY_DEFINE(producer_stacks, 2, 1024);
 k_thread producers[2];
@@ -177,6 +238,80 @@ ZTEST(transport, test_async_uart_sends_copied_data_and_reports_abort)
     zassert_true(completion.ticket == request.ticket);
     zassert_equal(completion.outcome, TxOutcome::sent);
     uart_emul_flush_tx_data(uart_async);
+}
+
+ZTEST(transport, test_can_callbacks_fan_out_and_preserve_cached_frames)
+{
+    CanFrame sent{.id = 0x128, .size = 8, .data = {0, 1, 2, 3, 4, 5, 6, 7}};
+    send_can2(sent);
+    zassert_ok(k_sem_take(&callback_exact_ready, K_MSEC(100)));
+    zassert_ok(k_sem_take(&callback_masked_ready, K_MSEC(100)));
+    zassert_not_equal(callback_exact.thread, k_current_get());
+    zassert_equal(callback_exact.thread, callback_masked.thread);
+
+    CanFrame received{};
+    zassert_true(can2.try_receive(received, can2_fifo));
+    const CallbackProbe *probes[]{&callback_exact, &callback_masked};
+    for (const auto *probe : probes) {
+        zassert_false(probe->in_isr);
+        zassert_equal(probe->frame.id, sent.id);
+        zassert_equal(probe->frame.size, sent.size);
+        zassert_false(probe->frame.extended);
+        zassert_mem_equal(probe->frame.data, sent.data, sent.size);
+        zassert_equal(probe->frame.received_at_us, received.received_at_us);
+        zassert_equal(probe->frame.session, received.session);
+        zassert_equal(probe->frame.sequence, received.sequence);
+    }
+    zassert_true(can2.read_latest(callback_latest, received));
+    zassert_equal(received.sequence, callback_exact.frame.sequence);
+    zassert_equal(k_sem_count_get(&callback_extended_ready), 0);
+
+    sent.id = 0x129;
+    send_can2(sent);
+    zassert_ok(k_sem_take(&callback_masked_ready, K_MSEC(100)));
+    zassert_equal(callback_masked.frame.id, sent.id);
+    zassert_equal(k_sem_count_get(&callback_exact_ready), 0);
+    zassert_true(can2.try_receive(received, can2_fifo));
+
+    sent.id = 0x128;
+    sent.extended = true;
+    send_can2(sent);
+    zassert_ok(k_sem_take(&callback_extended_ready, K_MSEC(100)));
+    zassert_equal(callback_extended.frame.id, sent.id);
+    zassert_true(callback_extended.frame.extended);
+    zassert_equal(k_sem_count_get(&callback_exact_ready), 0);
+    zassert_equal(k_sem_count_get(&callback_masked_ready), 0);
+    zassert_false(can2.try_receive(received, can2_fifo));
+}
+
+ZTEST(transport, test_can_callbacks_overflow_and_retire_on_stop)
+{
+    const CanFrame sent{.id = 0x12c, .size = 1, .data = {0x73}};
+    const auto before = can2.snapshot_stats();
+    send_can2(sent);
+    zassert_ok(k_sem_take(&callback_paused, K_MSEC(100)));
+    zassert_equal(blocking_callback.stop_status, -EDEADLK);
+    CanFrame received{};
+    zassert_true(can2.try_receive(received, can2_fifo));
+
+    for (int i = 0; i <= CONFIG_ROBOT_CAN_CALLBACK_QUEUE_DEPTH; ++i) {
+        send_can2(sent);
+        zassert_true(can2.try_receive(received, can2_fifo));
+        zassert_equal(received.data[0], sent.data[0]);
+    }
+    zassert_equal(can2.snapshot_stats().rx_callback_dropped, before.rx_callback_dropped + 1);
+    zassert_equal(can2.snapshot_stats().rx_dropped, before.rx_dropped);
+    zassert_equal(can2.stop(), -ETIMEDOUT);
+    k_sem_give(&callback_release);
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
+    zassert_false(can2.try_receive(received, can2_fifo));
+    // Drain invalidated notifications before submitting a new callback frame.
+    k_msleep(10);
+    zassert_equal(atomic_get(&blocking_callback.calls), 1);
+    send_can2(sent);
+    zassert_true(WAIT_FOR(atomic_get(&blocking_callback.calls) == 2, 100000, k_msleep(1)));
+    zassert_true(can2.try_receive(received, can2_fifo));
 }
 
 ZTEST(transport, test_can_frame_boundaries_and_filter)

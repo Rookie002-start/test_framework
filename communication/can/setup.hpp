@@ -30,7 +30,14 @@ private:
 
 struct CanRxRegistration {
     CanFilter filter;
-    CanRxRoute &route;
+    CanRxRoute *route{};
+    void (*callback)(const CanFrame &, void *){};
+    void *user_data{};
+
+    bool matches(const CanFrame &frame) const
+    {
+        return frame.extended == filter.extended && ((frame.id ^ filter.id) & filter.mask) == 0;
+    }
 };
 
 struct CanRxRegistry;
@@ -45,6 +52,7 @@ public:
 
 private:
     friend class CanEndpoint;
+    friend struct CanRxRegistry;
 
     CanEndpointStorage(drivers::ZephyrCan &driver, TxQueue &tx, CanBus bus);
     static void receive(void *context, const CanFrame *frame);
@@ -70,16 +78,25 @@ private:
 
 } // namespace robot::communication
 
-// Declare at namespace scope in a .cpp built into the app target, using can1
-// or can2. Pass a static CanFrame array for FIFO, or omit it for Latest
-// (full ID mask).
-// The name is the handle used by the endpoint receive and stats APIs.
-#define CAN_RX_REGISTER(bus, name, id, mask, extended, ...)                                      \
+#define ROBOT_CAN_RX_ENTRY(bus, name, id, mask, extended, ...)                                   \
     static_assert(::robot::communication::CanBus::bus == ::robot::communication::CanBus::can1 || \
                   ::robot::communication::CanBus::bus == ::robot::communication::CanBus::can2);  \
     static_assert(((id) | (mask)) <= ::robot::can_id_limit(extended), "Invalid CAN ID or mask"); \
-    static ::robot::communication::CanRxRoute name##_route{__VA_ARGS__};                         \
     static constinit const ::robot::communication::CanRxRegistration name                      \
         __attribute__((used, section("._robot_" #bus "_rx.static." #name),                        \
                        aligned(alignof(::robot::communication::CanRxRegistration)))) = {        \
-            {(id), (mask), (extended)}, name##_route}
+            {(id), (mask), (extended)}, __VA_ARGS__}
+
+// Declare at namespace scope in a .cpp built into the app target, using can1
+// or can2. Pass a static CanFrame array for FIFO, or omit it for Latest
+// (full ID mask). The name is the handle for endpoint receive and stats APIs.
+#define CAN_RX_REGISTER(bus, name, id, mask, extended, ...)                                      \
+    static ::robot::communication::CanRxRoute name##_route{__VA_ARGS__};                          \
+    ROBOT_CAN_RX_ENTRY(bus, name, id, mask, extended, &name##_route)
+
+// Callback-only subscription at namespace scope in an app .cpp. Callbacks on
+// both buses share one notification thread and may block. Copy the frame to
+// retain it past the call. Pass nullptr or the address of static user data.
+#define CAN_RX_REGISTER_CALLBACK(bus, name, id, mask, extended, callback, user_data)             \
+    static_assert((callback) != nullptr, "CAN RX callback must be non-null");                    \
+    ROBOT_CAN_RX_ENTRY(bus, name, id, mask, extended, nullptr, (callback), (user_data))

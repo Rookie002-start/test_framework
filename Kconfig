@@ -12,6 +12,21 @@ config ROBOT_CAN_RX_QUEUE_DEPTH
 	  Number of received frames retained for the consumer. New frames are
 	  dropped and counted when the queue is full.
 
+config ROBOT_CAN_CALLBACK_QUEUE_DEPTH
+	int "CAN receive notification queue depth"
+	range 1 64
+	default 8
+	help
+	  Pending frames shared by both buses. When full, only the new callback
+	  notification is dropped. FIFO and Latest routes keep their own storage.
+
+config ROBOT_CAN_CALLBACK_STACK_SIZE
+	int "CAN receive callback thread stack size"
+	range 512 8192
+	default 1024
+	help
+	  Stack for the CAN notification thread, including user callback code.
+
 config ROBOT_UART_RX_QUEUE_DEPTH
 	int "UART receive queue depth"
 	range 1 256
