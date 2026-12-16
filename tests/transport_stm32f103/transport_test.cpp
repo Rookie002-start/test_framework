@@ -32,10 +32,10 @@ constinit robot::drivers::ZephyrUart uart_driver{
     DEVICE_DT_GET(DT_ALIAS(robot_uart)), robot::drivers::UartPlatform::stm32, uart_dma_resources};
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 UartChunk uart_rx[uart_rx_depth];
-CanRxRoute routes[]{{{can_id, 0x7ff, false}, can_rx}};
+CAN_RX_REGISTER(can1, can_rx_route, can_id, 0x7ff, false, can_rx);
 TxStorage<CanFrame> can_tx;
 TxStorage<UartPayload> uart_tx;
-CanEndpointStorage can_storage{can_driver, can_tx, routes};
+CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
 UartEndpointStorage uart_storage{uart_driver, uart_tx, uart_rx};
 CanEndpoint can{can_storage};
 UartEndpoint serial{uart_storage};
@@ -64,7 +64,7 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
         zassert_true(can.try_submit(sent).result == SubmitResult::accepted, "CAN TX submission failed");
 
         CanFrame received{};
-        zassert_true(WAIT_FOR(can.try_receive(received), timeout_ms * 1000, k_msleep(1)),
+        zassert_true(WAIT_FOR(can.try_receive(received, can_rx_route), timeout_ms * 1000, k_msleep(1)),
                      "CAN RX timed out for DLC %u", static_cast<unsigned>(sent.size));
         zassert_equal(received.id, sent.id, "CAN frame ID differs");
         zassert_equal(received.extended, sent.extended, "CAN frame format differs");
@@ -235,7 +235,7 @@ ZTEST(transport_stm32f103, test_x_external_can_bus_off_recovery)
 
     printk("BUS_OFF_RX_CHECK: send standard CAN frame 0x123#A5\n");
     CanFrame received{};
-    zassert_true(WAIT_FOR(can.try_receive(received) && received.size == 1 &&
+    zassert_true(WAIT_FOR(can.try_receive(received, can_rx_route) && received.size == 1 &&
                               received.data[0] == 0xa5,
                           5000000, k_msleep(1)), "No external RX after CAN recovery");
     zassert_equal(received.session, final.ticket.session);

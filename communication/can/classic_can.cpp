@@ -1,7 +1,36 @@
 #include "communication/can/setup.hpp"
 
 namespace robot::communication {
+
+extern "C" {
+extern const CanRxRegistration _robot_can1_rx_list_start[], _robot_can1_rx_list_end[];
+extern const CanRxRegistration _robot_can2_rx_list_start[], _robot_can2_rx_list_end[];
+}
+
+struct CanRxRegistry {
+    const CanRxRegistration *const first;
+    const CanRxRegistration *const last;
+    atomic_ptr_t owner{};
+
+    const CanRxRegistration *begin() const { return first; }
+    const CanRxRegistration *end() const { return last; }
+    bool contains(const CanRxRegistration &registration) const
+    {
+        for (const auto &entry : *this) {
+            if (&entry == &registration) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 namespace {
+
+constinit CanRxRegistry registries[]{
+    {_robot_can1_rx_list_start, _robot_can1_rx_list_end},
+    {_robot_can2_rx_list_start, _robot_can2_rx_list_end},
+};
 
 bool usable(CanState state)
 {
@@ -9,6 +38,11 @@ bool usable(CanState state)
 }
 
 } // namespace
+
+CanEndpointStorage::CanEndpointStorage(drivers::ZephyrCan &driver, TxQueue &tx, CanBus bus)
+    : driver_(driver), tx_(tx), registry_(registries[static_cast<size_t>(bus)])
+{
+}
 
 void CanEndpointStorage::receive(void *context, const CanFrame *frame)
 {
@@ -30,12 +64,13 @@ void CanEndpointStorage::receive(void *context, const CanFrame *frame)
     CanFrame sample = *frame;
     sample.session = session;
     sample.sequence = sequence;
-    for (size_t index = 0; index < s.route_count_; ++index) {
-        auto &route = s.routes_[index];
-        const auto filter = route.filter_;
+    // Every matching registration gets the same sample and sequence number.
+    for (const auto &entry : s.registry_) {
+        const auto filter = entry.filter;
         if (sample.extended != filter.extended || ((sample.id ^ filter.id) & filter.mask) != 0) {
             continue;
         }
+        auto &route = entry.route;
         if (route.latest_only_) {
             key = k_spin_lock(&s.rx_lock_);
             if (route.has_latest_) {
@@ -109,17 +144,15 @@ CanState CanEndpointStorage::refresh_link()
 
 void CanEndpointStorage::clear_rx()
 {
-    for (size_t i = 0; i < route_count_; ++i) {
-        auto &route = routes_[i];
+    const auto key = k_spin_lock(&rx_lock_);
+    for (const auto &entry : registry_) {
+        auto &route = entry.route;
         if (route.latest_only_) {
-            const auto key = k_spin_lock(&rx_lock_);
             route.has_latest_ = false;
-            k_spin_unlock(&rx_lock_, key);
         } else {
             route.fifo_.clear();
         }
     }
-    const auto key = k_spin_lock(&rx_lock_);
     rx_sequence_ = 0;
     k_spin_unlock(&rx_lock_, key);
 }
@@ -148,11 +181,10 @@ int CanEndpoint::start(CanConfig config)
     }
     bool formats[2]{};
     CanFilter filters[2]{};
-    for (size_t i = 0; i < s.route_count_; ++i) {
-        const auto &route = s.routes_[i];
-        const auto filter = route.filter_;
+    for (const auto &entry : s.registry_) {
+        const auto filter = entry.filter;
         const auto limit = can_id_limit(filter.extended);
-        if ((filter.id | filter.mask) > limit || (route.latest_only_ && filter.mask != limit)) {
+        if (entry.route.latest_only_ && filter.mask != limit) {
             return s.fault(-EINVAL);
         }
         const size_t format = filter.extended;
@@ -171,13 +203,18 @@ int CanEndpoint::start(CanConfig config)
     s.config_ = config;
     s.attempts_ = 0;
     s.next_attempt_us_ = 0;
-    s.clear_rx();
+    // The static routes on a logical bus have one active endpoint owner.
+    if (!atomic_ptr_cas(&s.registry_.owner, nullptr, &s)) {
+        return s.fault(-EBUSY);
+    }
     const int status = s.driver_.start(first, count, config.loopback,
                                        config.manual_recovery, CanEndpointStorage::receive,
                                        CanEndpointStorage::state_changed, &s);
     if (status != 0) {
+        atomic_ptr_set(&s.registry_.owner, nullptr);
         return s.fault(status);
     }
+    s.clear_rx();
     s.tx_.open_session();
     const auto link = s.refresh_link();
     if (!usable(link)) {
@@ -201,14 +238,20 @@ int CanEndpoint::stop()
     if (!s.tx_.wait_for_publishers()) {
         return s.fault(-ETIMEDOUT);
     }
-    const int status = s.driver_.stop();
-    if (status != 0) {
-        return s.fault(status);
+    const bool owned = atomic_ptr_get(&s.registry_.owner) == &s;
+    if (owned) {
+        const int status = s.driver_.stop();
+        if (status != 0) {
+            return s.fault(status);
+        }
+        s.clear_rx();
     }
     const auto key = k_spin_lock(&s.rx_lock_);
     s.report_state(CanState::stopped, 0, 0);
+    if (owned) {
+        atomic_ptr_set(&s.registry_.owner, nullptr);
+    }
     k_spin_unlock(&s.rx_lock_, key);
-    s.clear_rx();
     s.tx_.finish_stopped(TxOutcome::cancelled, -ECANCELED);
     return 0;
 }
@@ -275,27 +318,34 @@ bool CanEndpoint::try_take_completion(TxCompletion &completion)
     return storage_.tx_.take_completion(completion);
 }
 
-bool CanEndpoint::try_receive(CanFrame &frame, size_t route)
+bool CanEndpoint::try_receive(CanFrame &frame, const CanRxRegistration &registration)
 {
     auto &s = storage_;
-    return state() == EndpointState::running && route < s.route_count_ &&
-           !s.routes_[route].latest_only_ && s.routes_[route].fifo_.pop(frame) &&
-           frame.session == s.tx_.session();
-}
-
-bool CanEndpoint::read_latest(size_t route, CanFrame &frame)
-{
-    auto &s = storage_;
-    if (state() != EndpointState::running || route >= s.route_count_) {
+    if (!s.registry_.contains(registration) || registration.route.latest_only_) {
         return false;
     }
     const auto key = k_spin_lock(&s.rx_lock_);
-    const bool available = s.routes_[route].has_latest_;
+    const bool available = state() == EndpointState::running && registration.route.fifo_.pop(frame) &&
+                           frame.session == s.tx_.session();
+    k_spin_unlock(&s.rx_lock_, key);
+    return available;
+}
+
+bool CanEndpoint::read_latest(const CanRxRegistration &registration, CanFrame &frame)
+{
+    auto &s = storage_;
+    if (!s.registry_.contains(registration) || !registration.route.latest_only_) {
+        return false;
+    }
+    const auto key = k_spin_lock(&s.rx_lock_);
+    const auto &route = registration.route;
+    const bool available = state() == EndpointState::running && route.has_latest_ &&
+                           route.latest_.session == s.tx_.session();
     if (available) {
-        frame = s.routes_[route].latest_;
+        frame = route.latest_;
     }
     k_spin_unlock(&s.rx_lock_, key);
-    return available && frame.session == s.tx_.session();
+    return available;
 }
 
 CanStats CanEndpoint::snapshot_stats() const
@@ -308,16 +358,19 @@ CanStats CanEndpoint::snapshot_stats() const
     return stats;
 }
 
-bool CanEndpoint::snapshot_route_stats(size_t route, CanRouteStats &stats) const
+bool CanEndpoint::snapshot_route_stats(const CanRxRegistration &registration, CanRouteStats &stats) const
 {
     auto &s = storage_;
-    if (route >= s.route_count_) {
+    if (!s.registry_.contains(registration)) {
         return false;
     }
     const auto key = k_spin_lock(&s.rx_lock_);
-    stats = s.routes_[route].stats_;
+    const bool owned = atomic_ptr_get(&s.registry_.owner) == &s;
+    if (owned) {
+        stats = registration.route.stats_;
+    }
     k_spin_unlock(&s.rx_lock_, key);
-    return true;
+    return owned;
 }
 
 int CanEndpointStorage::send(void *context, TxQueue::Slot &slot)

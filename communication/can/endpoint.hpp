@@ -36,6 +36,7 @@ struct CanConfig {
 };
 
 class CanEndpointStorage;
+struct CanRxRegistration;
 struct ServiceEndpoint;
 enum class ServiceWork;
 
@@ -47,6 +48,7 @@ public:
 
     // Lifecycle methods belong to one control thread. recover() makes one
     // bounded attempt and returns -EAGAIN while its retry budget remains.
+    // Stop successfully before destroying the endpoint's driver or storage.
     int start(CanConfig config = {});
     int stop();
     int recover();
@@ -55,10 +57,10 @@ public:
 
     Submission try_submit(const CanFrame &frame, TxOptions options = {});
     bool try_take_completion(TxCompletion &completion);
-    bool try_receive(CanFrame &frame, size_t route = 0);
-    bool read_latest(size_t route, CanFrame &frame);
+    bool try_receive(CanFrame &frame, const CanRxRegistration &registration);
+    bool read_latest(const CanRxRegistration &registration, CanFrame &frame);
     CanStats snapshot_stats() const;
-    bool snapshot_route_stats(size_t route, CanRouteStats &stats) const;
+    bool snapshot_route_stats(const CanRxRegistration &registration, CanRouteStats &stats) const;
 
 private:
     friend struct ServiceEndpoint;

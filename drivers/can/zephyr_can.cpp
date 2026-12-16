@@ -82,8 +82,8 @@ int ZephyrCan::start(const CanFilter *filters, size_t filter_count, bool loopbac
     if (!can_retire_callbacks()) {
         return -ENOTSUP;
     }
-    if (receive == nullptr || state_changed == nullptr || filters == nullptr ||
-        filter_count == 0 || filter_count > ARRAY_SIZE(filter_ids_)) {
+    if (receive == nullptr || state_changed == nullptr ||
+        (filter_count != 0 && filters == nullptr) || filter_count > ARRAY_SIZE(filter_ids_)) {
         return -EINVAL;
     }
     if (!claim_.acquire(controller_)) {

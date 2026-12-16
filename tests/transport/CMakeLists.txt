@@ -4,7 +4,7 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(robot_transport_tests)
 
 target_include_directories(app PRIVATE ../..)
-target_sources(app PRIVATE transport_test.cpp)
+target_sources(app PRIVATE transport_test.cpp can_rx_extended.cpp)
 target_compile_definitions(app PRIVATE ROBOT_TEST_UART_ASYNC_EMULATOR=1)
 add_subdirectory(../../drivers drivers)
 add_subdirectory(../../communication communication)

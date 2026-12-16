@@ -10,6 +10,8 @@
 
 using namespace robot::communication;
 
+bool read_extended_can1(CanEndpoint &endpoint, CanFrame &frame);
+
 namespace {
 
 constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
@@ -17,12 +19,12 @@ constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
 constexpr const device *uart2 = DEVICE_DT_GET(DT_NODELABEL(transport_uart2));
 constexpr const device *uart_async = DEVICE_DT_GET(DT_NODELABEL(transport_uart_async));
 constexpr const device *can_device = DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus));
+constexpr const device *can2_device = DEVICE_DT_GET(DT_NODELABEL(transport_can2));
 using robot::drivers::CanBackend;
 using robot::drivers::UartPlatform;
 
 constinit robot::drivers::ZephyrCan can_driver{can_device, CanBackend::cooperative_loopback};
-constinit robot::drivers::ZephyrCan can2_driver{
-    DEVICE_DT_GET(DT_NODELABEL(transport_can2)), CanBackend::cooperative_loopback};
+constinit robot::drivers::ZephyrCan can2_driver{can2_device, CanBackend::cooperative_loopback};
 constinit robot::drivers::ZephyrUart uart_driver{uart, UartPlatform::cooperative_emulator};
 constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartPlatform::cooperative_emulator};
 constinit robot::drivers::UartDmaBuffers async_buffers{};
@@ -30,8 +32,9 @@ constinit robot::drivers::ZephyrUart async_driver{
     uart_async, UartPlatform::cooperative_emulator, {.buffers = &async_buffers}};
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 CanFrame can2_rx[2];
-CanRxRoute can_routes[]{{{0x123, 0x7ff, false}, can_rx}};
-CanRxRoute can2_routes[]{{{0x123, 0x7ff, false}, can2_rx}, CanRxRoute{{0x123, 0x7ff, false}}};
+CAN_RX_REGISTER(can1, can1_rx, 0x123, 0x7ff, false, can_rx);
+CAN_RX_REGISTER(can2, can2_fifo, 0x120, 0x7f0, false, can2_rx);
+CAN_RX_REGISTER(can2, can2_latest, 0x123, 0x7ff, false);
 UartChunk serial_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
 UartChunk serial2_rx[2];
 UartChunk async_rx[8];
@@ -40,8 +43,8 @@ TxStorage<CanFrame> can2_tx;
 TxStorage<UartPayload> serial_tx;
 TxStorage<UartPayload> serial2_tx;
 TxStorage<UartPayload> async_tx;
-CanEndpointStorage can_storage{can_driver, can_tx, can_routes};
-CanEndpointStorage can2_storage{can2_driver, can2_tx, can2_routes};
+CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
+CanEndpointStorage can2_storage{can2_driver, can2_tx, CanBus::can2};
 UartEndpointStorage serial_storage{uart_driver, serial_tx, serial_rx};
 UartEndpointStorage serial2_storage{uart2_driver, serial2_tx, serial2_rx};
 UartEndpointStorage async_storage{async_driver, async_tx, async_rx};
@@ -184,7 +187,7 @@ ZTEST(transport, test_can_frame_boundaries_and_filter)
     zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
     CanFrame rx{};
-    zassert_true(can.try_receive(rx));
+    zassert_true(can.try_receive(rx, can1_rx));
     zassert_equal(rx.id, tx.id);
     zassert_equal(rx.size, tx.size);
     zassert_mem_equal(rx.data, tx.data, tx.size);
@@ -192,7 +195,7 @@ ZTEST(transport, test_can_frame_boundaries_and_filter)
     tx.id = 0x124;
     zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
-    zassert_false(can.try_receive(rx));
+    zassert_false(can.try_receive(rx, can1_rx));
     zassert_equal(can.snapshot_stats().tx.sent - completed_before, 2);
     tx.size = 9;
     zassert_true(can.try_submit(tx).result == SubmitResult::invalid);
@@ -214,17 +217,17 @@ ZTEST(transport, test_can_overflow_preserves_queued_frame_order)
 
     CanFrame rx{};
     for (int index = 0; index < depth; ++index) {
-        zassert_true(can.try_receive(rx));
+        zassert_true(can.try_receive(rx, can1_rx));
         zassert_equal(rx.data[0], static_cast<uint8_t>(index));
     }
-    zassert_false(can.try_receive(rx));
+    zassert_false(can.try_receive(rx, can1_rx));
     zassert_equal(can.snapshot_stats().rx_dropped - dropped_before, 1);
 
     zassert_true(can.try_submit(tx).result == SubmitResult::accepted);
     k_sleep(K_MSEC(10));
-    zassert_true(can.try_receive(rx));
+    zassert_true(can.try_receive(rx, can1_rx));
     zassert_equal(rx.data[0], tx.data[0]);
-    zassert_false(can.try_receive(rx));
+    zassert_false(can.try_receive(rx, can1_rx));
 }
 
 ZTEST(transport, test_uart_send_copies_and_fills_multiple_fifo_chunks)
@@ -290,29 +293,116 @@ ZTEST(transport, test_can_instances_and_latest_route)
         zassert_true(completion.ticket == ticket);
         zassert_equal(completion.outcome, TxOutcome::sent);
     }
-    zassert_false(can.try_receive(frame));
+    zassert_false(can.try_receive(frame, can1_rx));
+    zassert_false(can.try_receive(frame, can2_fifo));
     zassert_equal(can.snapshot_stats().tx.sent, first_stats.tx.sent);
 
-    zassert_true(can2.try_receive(frame));
+    zassert_true(can2.try_receive(frame, can2_fifo));
     zassert_equal(frame.data[0], 0x52);
     const auto sequence = frame.sequence;
-    zassert_true(can2.try_receive(frame));
+    zassert_true(can2.try_receive(frame, can2_fifo));
     zassert_equal(frame.data[0], 0x53);
     zassert_true(frame.sequence > sequence);
-    zassert_false(can2.try_receive(frame));
-    zassert_true(can2.read_latest(1, frame));
+    zassert_false(can2.try_receive(frame, can2_fifo));
+    const auto latest_sequence = frame.sequence;
+    zassert_true(can2.read_latest(can2_latest, frame));
     zassert_equal(frame.data[0], 0x53);
-    zassert_true(can2.read_latest(1, frame));
+    zassert_equal(frame.sequence, latest_sequence);
+    zassert_true(can2.read_latest(can2_latest, frame));
     zassert_equal(can2.snapshot_stats().latest_overwritten, second_stats.latest_overwritten + 1);
+    CanRouteStats route_stats{};
+    zassert_true(can2.snapshot_route_stats(can2_fifo, route_stats));
+    zassert_equal(route_stats.high_water, 2);
+    zassert_false(can.snapshot_route_stats(can2_fifo, route_stats));
+}
+
+ZTEST(transport, test_can_section_mask_format_and_restart)
+{
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
+
+    CanFrame frame{.id = 0x123, .size = 1, .data = {0x35}};
+    CanFrame received{};
+    zassert_equal(can.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can.try_receive(received, can1_rx), 100000, k_msleep(1)));
+    zassert_false(read_extended_can1(can, received));
+
+    frame.extended = true;
+    zassert_equal(can.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(read_extended_can1(can, received), 100000, k_msleep(1)));
+    zassert_true(received.extended);
+    zassert_equal(received.id, frame.id);
+    zassert_false(can.try_receive(received, can1_rx));
+    zassert_false(read_extended_can1(can2, received));
+
+    frame.extended = false;
+    frame.id = 0x12a;
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.try_receive(received, can2_fifo), 100000, k_msleep(1)));
+    zassert_equal(received.id, frame.id);
+    zassert_false(can2.read_latest(can2_latest, received));
+
+    frame.id = 0x130;
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    TxCompletion completion{};
+    for (int i = 0; i < 2; ++i) {
+        zassert_true(WAIT_FOR(can2.try_take_completion(completion), 100000, k_msleep(1)));
+        zassert_equal(completion.outcome, TxOutcome::sent);
+    }
+    zassert_false(can2.try_receive(received, can2_fifo));
+
+    frame.id = 0x123;
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.read_latest(can2_latest, received), 100000, k_msleep(1)));
+    const auto old_session = received.session;
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
+    zassert_false(can2.try_receive(received, can2_fifo));
+    zassert_false(can2.read_latest(can2_latest, received));
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.try_receive(received, can2_fifo), 100000, k_msleep(1)));
+    zassert_equal(received.sequence, 1);
+    zassert_not_equal(received.session, old_session);
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
+}
+
+ZTEST(transport, test_can_section_recovery_clears_routes)
+{
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
+    const CanFrame frame{.id = 0x123, .size = 1, .data = {0x56}};
+    CanFrame received{};
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.read_latest(can2_latest, received), 100000, k_msleep(1)));
+    const auto old_session = received.session;
+
+    // Take down the loopback controller while its endpoint is running.
+    zassert_ok(can_stop(can2_device));
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.state() == EndpointState::recovering, 100000, k_msleep(1)));
+    zassert_false(can2.try_receive(received, can2_fifo));
+    zassert_false(can2.read_latest(can2_latest, received));
+
+    zassert_ok(can_start(can2_device));
+    zassert_ok(can2.recover());
+    zassert_false(can2.try_receive(received, can2_fifo));
+    zassert_false(can2.read_latest(can2_latest, received));
+    zassert_equal(can2.try_submit(frame).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR(can2.try_receive(received, can2_fifo), 100000, k_msleep(1)));
+    zassert_equal(received.sequence, 1);
+    zassert_not_equal(received.session, old_session);
+    zassert_true(can2.read_latest(can2_latest, received));
+    zassert_equal(received.sequence, 1);
+    zassert_ok(can2.stop());
+    zassert_ok(can2.start({.loopback = true}));
 }
 
 ZTEST(transport, test_duplicate_binding_and_startup_rollback)
 {
     robot::drivers::ZephyrCan second_driver{can_device, CanBackend::cooperative_loopback};
-    CanFrame rx[2];
-    CanRxRoute routes[]{{{0x123, 0x7ff, false}, rx}, CanRxRoute{{0x123, 0x1fffffff, true}}};
     TxStorage<CanFrame, 1, 1> tx;
-    CanEndpointStorage storage{second_driver, tx, routes};
+    CanEndpointStorage storage{second_driver, tx, CanBus::can1};
     CanEndpoint duplicate{storage};
 
     zassert_equal(can.start({.loopback = true}), -EALREADY);

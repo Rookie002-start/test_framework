@@ -19,10 +19,8 @@ namespace {
 #if ROBOT_HAS_CAN
 constinit robot::drivers::ZephyrCan can_driver{
     DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus)), CanBackend::bxcan_irq};
-CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
-CanRxRoute can_routes[]{{{0, 0, false}, can_rx}};
 TxStorage<CanFrame> can_tx;
-CanEndpointStorage can_storage{can_driver, can_tx, can_routes};
+CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
 CanEndpoint can{can_storage};
 #endif
 
