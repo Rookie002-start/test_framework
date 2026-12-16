@@ -1,0 +1,20 @@
+menu "Robot drivers"
+
+choice ROBOT_UART_BACKEND
+	prompt "Robot UART backend"
+	depends on ROBOT_UART
+	default ROBOT_UART_INTERRUPT
+
+config ROBOT_UART_INTERRUPT
+	bool "Interrupt"
+	depends on UART_INTERRUPT_DRIVEN
+
+config ROBOT_UART_DMA
+	bool "Async DMA"
+	depends on UART_ASYNC_API && DMA
+	help
+	  The robot UART Devicetree node must provide TX and RX DMA channels.
+
+endchoice
+
+endmenu

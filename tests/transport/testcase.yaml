@@ -5,3 +5,14 @@ tests:
     tags:
       - can
       - uart
+  zephyr_robot.transport.dma:
+    platform_allow:
+      - native_sim/native/64
+    tags:
+      - can
+      - uart
+      - dma
+    extra_configs:
+      - CONFIG_UART_ASYNC_API=y
+      - CONFIG_DMA=y
+      - CONFIG_ROBOT_UART_DMA=y

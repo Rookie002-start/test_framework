@@ -1,0 +1,75 @@
+menu "Robot communication"
+
+menuconfig ROBOT_CAN
+	bool "Robot CAN communication"
+	depends on CAN
+
+if ROBOT_CAN
+
+config ROBOT_CAN_RX_QUEUE_DEPTH
+	int "Classic CAN receive queue depth"
+	range 1 256
+	default 16
+	help
+	  Number of received frames retained for the consumer. New frames are
+	  dropped and counted when the queue is full.
+
+config ROBOT_CAN_CALLBACK_QUEUE_DEPTH
+	int "CAN receive notification queue depth"
+	range 1 64
+	default 8
+	help
+	  Pending frames shared by both buses. When full, only the new callback
+	  notification is dropped. FIFO and Latest routes keep their own storage.
+
+config ROBOT_CAN_CALLBACK_STACK_SIZE
+	int "CAN receive callback thread stack size"
+	range 512 8192
+	default 1024
+	help
+	  Stack for the CAN notification thread, including user callback code.
+
+endif # ROBOT_CAN
+
+menuconfig ROBOT_UART
+	bool "Robot UART communication"
+	depends on SERIAL
+	depends on UART_INTERRUPT_DRIVEN || (UART_ASYNC_API && DMA)
+
+if ROBOT_UART
+
+config ROBOT_UART_RX_QUEUE_DEPTH
+	int "UART receive queue depth"
+	range 1 256
+	default 16
+	help
+	  Number of UART chunks retained for the consumer. Each chunk holds up
+	  to 32 bytes. Overflow is counted and marks a discontinuity in the stream.
+
+endif # ROBOT_UART
+
+if ROBOT_CAN || ROBOT_UART
+
+config ROBOT_TX_NORMAL_DEPTH
+	int "Default normal priority TX slots per endpoint"
+	range 1 64
+	default 4
+
+config ROBOT_TX_HIGH_DEPTH
+	int "Default high priority TX slots per endpoint"
+	range 1 64
+	default 4
+
+config ROBOT_TRANSPORT_STACK_SIZE
+	int "Transport service thread stack size"
+	range 512 8192
+	default 1024
+
+config ROBOT_STOP_TIMEOUT_MS
+	int "Transport stop handoff timeout (milliseconds)"
+	range 1 5000
+	default 50
+
+endif # ROBOT_CAN || ROBOT_UART
+
+endmenu

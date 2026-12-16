@@ -14,10 +14,7 @@ bool read_extended_can1(CanEndpoint &endpoint, CanFrame &frame);
 
 namespace {
 
-constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
-
 constexpr const device *uart2 = DEVICE_DT_GET(DT_NODELABEL(transport_uart2));
-constexpr const device *uart_async = DEVICE_DT_GET(DT_NODELABEL(transport_uart_async));
 constexpr const device *can_device = DEVICE_DT_GET(DT_CHOSEN(zephyr_canbus));
 constexpr const device *can2_device = DEVICE_DT_GET(DT_NODELABEL(transport_can2));
 using robot::drivers::CanBackend;
@@ -25,34 +22,42 @@ using robot::drivers::UartPlatform;
 
 constinit robot::drivers::ZephyrCan can_driver{can_device, CanBackend::cooperative_loopback};
 constinit robot::drivers::ZephyrCan can2_driver{can2_device, CanBackend::cooperative_loopback};
-constinit robot::drivers::ZephyrUart uart_driver{uart, UartPlatform::cooperative_emulator};
 constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartPlatform::cooperative_emulator};
-constinit robot::drivers::UartDmaBuffers async_buffers{};
-constinit robot::drivers::ZephyrUart async_driver{
-    uart_async, UartPlatform::cooperative_emulator, {.buffers = &async_buffers}};
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 CanFrame can2_rx[2];
 CAN_RX_REGISTER(can1, can1_rx, 0x123, 0x7ff, false, can_rx);
 CAN_RX_REGISTER(can2, can2_fifo, 0x120, 0x7f0, false, can2_rx);
 CAN_RX_REGISTER(can2, can2_latest, 0x123, 0x7ff, false);
-UartChunk serial_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
 UartChunk serial2_rx[2];
-UartChunk async_rx[8];
 TxStorage<CanFrame> can_tx;
 TxStorage<CanFrame> can2_tx;
-TxStorage<UartPayload> serial_tx;
 TxStorage<UartPayload> serial2_tx;
-TxStorage<UartPayload> async_tx;
 CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
 CanEndpointStorage can2_storage{can2_driver, can2_tx, CanBus::can2};
-UartEndpointStorage serial_storage{uart_driver, serial_tx, serial_rx};
 UartEndpointStorage serial2_storage{uart2_driver, serial2_tx, serial2_rx};
-UartEndpointStorage async_storage{async_driver, async_tx, async_rx};
 CanEndpoint can{can_storage};
 CanEndpoint can2{can2_storage};
-UartEndpoint serial{serial_storage};
 UartEndpoint serial2{serial2_storage};
+
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
+constexpr const device *uart = DEVICE_DT_GET(DT_NODELABEL(transport_uart));
+constinit robot::drivers::ZephyrUart uart_driver{uart, UartPlatform::cooperative_emulator};
+UartChunk serial_rx[CONFIG_ROBOT_UART_RX_QUEUE_DEPTH];
+TxStorage<UartPayload> serial_tx;
+UartEndpointStorage serial_storage{uart_driver, serial_tx, serial_rx};
+UartEndpoint serial{serial_storage};
+#endif
+
+#ifdef CONFIG_ROBOT_UART_DMA
+constexpr const device *uart_async = DEVICE_DT_GET(DT_NODELABEL(transport_uart_async));
+constinit robot::drivers::UartDmaBuffers async_buffers{};
+constinit robot::drivers::ZephyrUart async_driver{
+    uart_async, UartPlatform::cooperative_emulator, {.buffers = &async_buffers}};
+UartChunk async_rx[8];
+TxStorage<UartPayload> async_tx;
+UartEndpointStorage async_storage{async_driver, async_tx, async_rx};
 UartEndpoint async_serial{async_storage};
+#endif
 
 K_SEM_DEFINE(callback_exact_ready, 0, 1);
 K_SEM_DEFINE(callback_masked_ready, 0, 1);
@@ -134,10 +139,14 @@ void *start_transports()
 {
     zassert_ok(can.start({.loopback = true}));
     zassert_ok(can2.start({.loopback = true}));
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
     zassert_ok(serial.start(UartConfig{UartBackend::interrupt}));
     zassert_ok(serial2.start(UartConfig{UartBackend::interrupt}));
+    static const ServiceEndpoint endpoints[]{can, can2, serial, serial2};
+#else
     zassert_ok(async_serial.start(UartConfig{UartBackend::async_dma}));
-    static const ServiceEndpoint endpoints[]{can, can2, serial, serial2, async_serial};
+    static const ServiceEndpoint endpoints[]{can, can2, async_serial};
+#endif
     zassert_ok(start_service(endpoints));
     return nullptr;
 }
@@ -147,13 +156,17 @@ void drain_completions(void *)
     TxCompletion completion{};
     while (can.try_take_completion(completion)) {}
     while (can2.try_take_completion(completion)) {}
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
     while (serial.try_take_completion(completion)) {}
     while (serial2.try_take_completion(completion)) {}
+#else
     while (async_serial.try_take_completion(completion)) {}
+#endif
 }
 
 } // namespace
 
+#ifdef CONFIG_ROBOT_UART_DMA
 ZTEST(transport, test_async_uart_requires_dma_resources)
 {
     zassert_ok(serial2.stop());
@@ -161,7 +174,6 @@ ZTEST(transport, test_async_uart_requires_dma_resources)
     zassert_equal(serial2.start(UartConfig{UartBackend::async_dma}), -ENOTSUP);
     zassert_equal(serial2.state(), EndpointState::faulted);
     zassert_ok(serial2.stop());
-    zassert_ok(serial2.start(UartConfig{UartBackend::interrupt}));
 }
 
 ZTEST(transport, test_async_uart_receives_offsets_across_buffers_and_restarts)
@@ -190,7 +202,6 @@ ZTEST(transport, test_async_uart_receives_offsets_across_buffers_and_restarts)
         received += chunk.size;
     }
     zassert_false(async_serial.try_receive(chunk));
-    zassert_false(serial.try_receive(chunk));
 
     zassert_ok(async_serial.stop());
     zassert_ok(async_serial.start(UartConfig{UartBackend::async_dma}));
@@ -239,6 +250,8 @@ ZTEST(transport, test_async_uart_sends_copied_data_and_reports_abort)
     zassert_equal(completion.outcome, TxOutcome::sent);
     uart_emul_flush_tx_data(uart_async);
 }
+
+#endif // CONFIG_ROBOT_UART_DMA
 
 ZTEST(transport, test_can_callbacks_fan_out_and_preserve_cached_frames)
 {
@@ -365,6 +378,7 @@ ZTEST(transport, test_can_overflow_preserves_queued_frame_order)
     zassert_false(can.try_receive(rx, can1_rx));
 }
 
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
 ZTEST(transport, test_uart_send_copies_and_fills_multiple_fifo_chunks)
 {
     uint8_t tx[113];
@@ -409,6 +423,8 @@ ZTEST(transport, test_uart_overflow_marks_next_admitted_chunk)
     zassert_equal(chunk.size, 1);
     zassert_equal(chunk.data[0], marker);
 }
+
+#endif // CONFIG_ROBOT_UART_INTERRUPT
 
 ZTEST(transport, test_can_instances_and_latest_route)
 {
@@ -567,6 +583,7 @@ ZTEST(transport, test_duplicate_binding_and_startup_rollback)
     zassert_ok(can.start({.loopback = true}));
 }
 
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
 ZTEST(transport, test_uart_stop_settles_active_and_queued_requests)
 {
     const auto before = serial2.snapshot_stats();
@@ -646,6 +663,8 @@ ZTEST(transport, test_uart_line_fault_resets_only_its_endpoint)
     zassert_not_equal(chunk.generation, old_generation);
     zassert_equal(chunk.sequence, 1);
 }
+
+#endif // CONFIG_ROBOT_UART_INTERRUPT
 
 ZTEST(transport, test_priority_backpressure_and_fifo_order)
 {

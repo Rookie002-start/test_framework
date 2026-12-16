@@ -150,11 +150,6 @@ ZTEST(transport_stm32f103, test_uart_pin_loopback)
 }
 
 #ifdef CONFIG_ROBOT_UART_DMA
-ZTEST(transport_stm32f103, test_uart_interrupt_pin_loopback)
-{
-    uart_pin_loopback(UartBackend::interrupt, TxOutcome::fifo_submitted);
-}
-
 ZTEST(transport_stm32f103, test_uart_dma_abort_and_restart)
 {
     const UartConfig config{UartBackend::async_dma};

@@ -60,14 +60,18 @@ void wake_service()
     k_sem_give(&work_ready);
 }
 
+#ifdef CONFIG_ROBOT_CAN
 ServiceWork ServiceEndpoint::poll_can(void *endpoint)
 {
     return static_cast<CanEndpoint *>(endpoint)->service();
 }
+#endif
 
+#ifdef CONFIG_ROBOT_UART
 ServiceWork ServiceEndpoint::poll_uart(void *endpoint)
 {
     return static_cast<UartEndpoint *>(endpoint)->service();
 }
+#endif
 
 } // namespace robot::communication

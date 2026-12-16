@@ -65,12 +65,12 @@ int ZephyrUart::start(UartBackend backend, Receive receive, ReceiveFault fault, 
     int status = -ENOTSUP;
     switch (backend_) {
     case UartBackend::interrupt:
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
         status = start_interrupt();
 #endif
         break;
     case UartBackend::async_dma:
-#ifdef CONFIG_UART_ASYNC_API
+#ifdef CONFIG_ROBOT_UART_DMA
         status = start_async();
 #endif
         break;
@@ -98,12 +98,12 @@ int ZephyrUart::stop()
     int status = -ENOTSUP;
     switch (backend_) {
     case UartBackend::interrupt:
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
         status = stop_interrupt();
 #endif
         break;
     case UartBackend::async_dma:
-#ifdef CONFIG_UART_ASYNC_API
+#ifdef CONFIG_ROBOT_UART_DMA
         status = stop_async();
 #endif
         break;
@@ -130,12 +130,12 @@ int ZephyrUart::try_send(const uint8_t *data, size_t size, TransmitDone done, vo
     tx_context_ = context;
     switch (backend_) {
     case UartBackend::interrupt:
-#ifdef CONFIG_UART_INTERRUPT_DRIVEN
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
         return send_interrupt(data, size);
 #endif
         break;
     case UartBackend::async_dma:
-#ifdef CONFIG_UART_ASYNC_API
+#ifdef CONFIG_ROBOT_UART_DMA
         return send_async(data, size);
 #endif
         break;

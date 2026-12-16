@@ -39,7 +39,7 @@ bash tests/transport_stm32f103/build_and_flash.sh --build-only
 
 ## USART2 Async/DMA 回环
 
-默认固件选择中断后端。DMA 版保留原接线，使用 DMA1 的发送通道 7 和接收通道 6。DMA 版也执行 IRQ 回环，并验证 DMA 发送中止后重启仍可正常收发。
+默认固件使用中断后端执行回环。DMA 版使用同一接线和 DMA1 的发送通道 7、接收通道 6 执行回环，并验证 DMA 发送中止后重启仍可正常收发。两种后端分别构建和验收。
 
 ```sh
 west build -b stm32f103 -d /tmp/robot-transport-stm32-dma tests/transport_stm32f103 -- \
