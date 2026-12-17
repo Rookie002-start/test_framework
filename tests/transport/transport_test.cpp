@@ -3,6 +3,12 @@
 #include "device/motor/dji/m3508/m3508.hpp"
 #include "device/referee/referee.hpp"
 
+#if defined(CONFIG_ROBOT_M3508) && defined(CONFIG_ROBOT_REFEREE)
+#include "device/manager/device_manager.hpp"
+#include "device/manager/device_registry.hpp"
+#include "device/motor/dji/protocol/c620.hpp"
+#endif
+
 #include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/can.h>
@@ -170,6 +176,147 @@ void drain_completions(void *)
 }
 
 } // namespace
+
+#if defined(CONFIG_ROBOT_M3508) && defined(CONFIG_ROBOT_REFEREE)
+namespace {
+
+using robot::device::DeviceContext;
+using robot::device::DeviceState;
+
+char stop_order[8];
+size_t stop_count;
+
+class LifecycleProbe final : public robot::device::IDevice {
+public:
+    explicit LifecycleProbe(char id) : id_(id) {}
+
+    int init(const DeviceContext &) override
+    {
+        ++init_count;
+        state_ = init_status == 0 ? DeviceState::initialized : DeviceState::error;
+        return init_status;
+    }
+
+    int start() override
+    {
+        ++start_count;
+        state_ = start_status == 0 ? DeviceState::started : DeviceState::error;
+        return start_status;
+    }
+
+    int stop() override
+    {
+        zassert_true(stop_count < sizeof(stop_order));
+        stop_order[stop_count++] = id_;
+        if (stop_status == 0) {
+            state_ = DeviceState::stopped;
+        }
+        return stop_status;
+    }
+
+    DeviceState state() const override { return state_; }
+
+    int init_status{};
+    int start_status{};
+    int stop_status{};
+    unsigned init_count{};
+    unsigned start_count{};
+    DeviceState state_{DeviceState::uninitialized};
+
+private:
+    const char id_;
+};
+
+LifecycleProbe first{'a'}, second{'b'}, last{'z'};
+ROBOT_DEVICE_REGISTER(a_probe, first);
+ROBOT_DEVICE_REGISTER(b_probe, second);
+ROBOT_DEVICE_REGISTER(z_probe, last);
+
+} // namespace
+
+ZTEST(transport, test_device_manager_lifecycle)
+{
+    using namespace robot::device;
+    using namespace robot::device::motor::dji;
+
+    DeviceManager devices;
+    const DeviceContext context{&can, &serial};
+    const auto *motor = devices.find("m3508");
+    const auto *ref = devices.find("referee");
+    zassert_not_null(motor);
+    zassert_not_null(ref);
+    zassert_is_null(devices.find("absent"));
+    zassert_equal(devices.start_all().status, -EPERM);
+
+    const auto init_error = devices.init_all({&can, nullptr});
+    zassert_equal(init_error.status, -ENODEV);
+    zassert_str_equal(init_error.name, "referee");
+    zassert_equal(motor->state(), DeviceState::initialized);
+    zassert_equal(ref->state(), DeviceState::error);
+    zassert_ok(devices.init_all(context).status);
+    zassert_ok(devices.init_all(context).status);
+    zassert_equal(first.init_count, 1);
+    zassert_equal(ref->state(), DeviceState::initialized);
+
+    last.start_status = -EIO;
+    const auto start_error = devices.start_all();
+    zassert_equal(start_error.status, -EIO);
+    zassert_str_equal(start_error.name, "z_probe");
+    zassert_equal(motor->state(), DeviceState::stopped);
+    zassert_equal(ref->state(), DeviceState::stopped);
+    zassert_equal(stop_count, 2);
+    zassert_mem_equal(stop_order, "ba", stop_count);
+    last.start_status = 0;
+    zassert_ok(devices.init_all(context).status);
+    zassert_ok(devices.start_all().status);
+    zassert_ok(devices.start_all().status);
+    zassert_equal(first.start_count, 2);
+    zassert_equal(motor->state(), DeviceState::started);
+    zassert_equal(ref->state(), DeviceState::started);
+
+    const CanFrame feedback{.id = feedback_id(CONFIG_ROBOT_M3508_ID), .size = 8,
+                            .data = {0x10, 0, 0, 120, 0, 13, 40}};
+    zassert_equal(can.try_submit(feedback).result, SubmitResult::accepted);
+    zassert_true(WAIT_FOR((poll_m3508(), registered_m3508().latest(monotonic_us()).current_raw == 13),
+                          100000, k_msleep(1)));
+
+    const uint8_t result[]{0xa5, 1, 0, 0xff, 0x5d, 2, 0, 2, 0x43, 0x34};
+    referee::ResultEvent event{};
+    zassert_equal(uart_emul_put_rx_data(uart, result, sizeof(result)), sizeof(result));
+    zassert_true(WAIT_FOR((referee::poll_referee(), referee::registered_referee().try_take_event(event)),
+                          100000, k_msleep(1)));
+    zassert_equal(event.result.winner, 2);
+
+    stop_count = 0;
+    second.stop_status = -EBUSY;
+    const auto stop_error = devices.stop_all();
+    zassert_equal(stop_error.status, -EBUSY);
+    zassert_str_equal(stop_error.name, "b_probe");
+    zassert_equal(stop_count, 3);
+    zassert_mem_equal(stop_order, "zba", stop_count);
+    zassert_equal(devices.start_all().status, -EBUSY);
+    second.stop_status = 0;
+    zassert_ok(devices.stop_all().status);
+    zassert_ok(devices.stop_all().status);
+    zassert_equal(stop_count, 4);
+    zassert_equal(stop_order[3], 'b');
+    zassert_equal(registered_m3508().latest(monotonic_us()).state, Availability::link_down);
+    zassert_equal(referee::registered_referee().latest(monotonic_us()).state, Availability::link_down);
+    zassert_equal(can.state(), EndpointState::running);
+    zassert_equal(serial.state(), EndpointState::running);
+
+    zassert_ok(devices.start_all().status);
+    last.state_ = DeviceState::error;
+    last.init_status = -EIO;
+    const auto retry_error = devices.init_all(context);
+    zassert_equal(retry_error.status, -EIO);
+    zassert_str_equal(retry_error.name, "z_probe");
+    zassert_equal(stop_count, 6);
+    zassert_mem_equal(stop_order + 4, "ba", 2);
+    zassert_equal(motor->state(), DeviceState::stopped);
+    zassert_equal(ref->state(), DeviceState::stopped);
+}
+#endif
 
 ZTEST(transport, test_dji_device_over_can_endpoint)
 {

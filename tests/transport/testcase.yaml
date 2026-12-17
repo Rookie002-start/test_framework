@@ -16,3 +16,13 @@ tests:
       - CONFIG_UART_ASYNC_API=y
       - CONFIG_DMA=y
       - CONFIG_ROBOT_UART_DMA=y
+  zephyr_robot.transport.devices:
+    platform_allow:
+      - native_sim/native/64
+    tags:
+      - can
+      - uart
+      - device
+    extra_configs:
+      - CONFIG_ROBOT_M3508=y
+      - CONFIG_ROBOT_REFEREE=y

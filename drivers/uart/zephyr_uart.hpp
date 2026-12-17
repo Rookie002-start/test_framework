@@ -18,8 +18,8 @@ struct alignas(32) UartDmaBuffers {
 };
 
 struct UartDmaResources {
-    const device *tx_controller{};
-    const device *rx_controller{};
+    const ::device *tx_controller{};
+    const ::device *rx_controller{};
     UartDmaBuffers *buffers{};
     uintptr_t uart_registers{};
 };
@@ -31,7 +31,7 @@ public:
     using ReceiveFault = void (*)(void *, UartRxFault);
     using TransmitDone = void (*)(void *, UartTxResult);
 
-    constexpr ZephyrUart(const device *port, UartPlatform platform, UartDmaResources dma = {})
+    constexpr ZephyrUart(const ::device *port, UartPlatform platform, UartDmaResources dma = {})
         : port_(port), platform_(platform), dma_(dma) {}
     ZephyrUart(const ZephyrUart &) = delete;
     ZephyrUart &operator=(const ZephyrUart &) = delete;
@@ -41,7 +41,7 @@ public:
     int try_send(const uint8_t *data, size_t size, TransmitDone done, void *context);
 
 private:
-    static void on_interrupt(const device *, void *context);
+    static void on_interrupt(const ::device *, void *context);
     static UartRxFault rx_fault(int native_status, bool halted = false);
     bool can_retire_callbacks(UartBackend backend) const;
     int start_interrupt();
@@ -54,7 +54,7 @@ private:
     int start_async();
     int stop_async();
     int send_async(const uint8_t *data, size_t size);
-    static void on_async(const device *, uart_event *event, void *context);
+    static void on_async(const ::device *, uart_event *event, void *context);
     void async_event(const uart_event &event);
     void async_tx_complete(const uart_event &event);
     void async_rx_ready(const uart_event &event);
@@ -62,7 +62,7 @@ private:
     bool async_tx_drained() const;
     int rx_buffer_index(const uint8_t *buffer) const;
 
-    const device *port_;
+    const ::device *port_;
     UartPlatform platform_;
     UartDmaResources dma_;
     UartBackend backend_{UartBackend::interrupt};

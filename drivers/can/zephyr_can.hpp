@@ -23,7 +23,7 @@ public:
     using Receive = void (*)(void *, const CanFrame *);
     using StateChanged = void (*)(void *, CanState, uint8_t, uint8_t);
 
-    constexpr ZephyrCan(const device *controller, CanBackend backend)
+    constexpr ZephyrCan(const ::device *controller, CanBackend backend)
         : controller_(controller), backend_(backend) {}
     ZephyrCan(const ZephyrCan &) = delete;
     ZephyrCan &operator=(const ZephyrCan &) = delete;
@@ -31,17 +31,17 @@ public:
     int start(const CanFilter *filters, size_t filter_count, bool loopback, bool manual_recovery,
               Receive receive, StateChanged state_changed, void *context);
     int stop();
-    using TransmitDone = void (*)(const device *, int, void *);
+    using TransmitDone = void (*)(const ::device *, int, void *);
     int try_send(const CanFrame &frame, TransmitDone done, void *request);
     CanState state(uint8_t &tx_errors, uint8_t &rx_errors) const;
     int recover(uint32_t timeout_ms);
 
 private:
-    static void on_receive(const device *, can_frame *raw, void *context);
+    static void on_receive(const ::device *, can_frame *raw, void *context);
     bool can_retire_callbacks() const;
     void remove_callbacks();
 
-    const device *controller_;
+    const ::device *controller_;
     CanBackend backend_;
     DeviceClaim claim_{};
     Receive receive_{};

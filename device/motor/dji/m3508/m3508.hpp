@@ -50,4 +50,10 @@ private:
     bool received_{};
 };
 
+#ifdef CONFIG_ROBOT_M3508
+M3508 &registered_m3508();
+// Poll from the same thread that controls the registered device lifecycle.
+void poll_m3508();
+#endif
+
 } // namespace robot::device::motor::dji

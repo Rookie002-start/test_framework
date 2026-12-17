@@ -5,11 +5,15 @@ project(robot_transport_tests)
 
 target_include_directories(app PRIVATE ../..)
 target_sources(app PRIVATE transport_test.cpp can_rx_extended.cpp)
-target_sources(app PRIVATE ../../device/motor/dji/protocol/c620.cpp
-                           ../../device/motor/dji/m3508/m3508.cpp
-                           ../../device/motor/dji/c620_current_group.cpp
-                           ../../device/referee/protocol/serial_2026.cpp
-                           ../../device/referee/referee.cpp)
+if(CONFIG_ROBOT_M3508 AND CONFIG_ROBOT_REFEREE)
+    add_subdirectory(../../device device)
+else()
+    target_sources(app PRIVATE ../../device/motor/dji/protocol/c620.cpp
+                               ../../device/motor/dji/m3508/m3508.cpp
+                               ../../device/motor/dji/c620_current_group.cpp
+                               ../../device/referee/protocol/serial_2026.cpp
+                               ../../device/referee/referee.cpp)
+endif()
 if(CONFIG_ROBOT_UART_DMA)
     target_compile_definitions(app PRIVATE ROBOT_TEST_UART_ASYNC_EMULATOR=1)
 endif()

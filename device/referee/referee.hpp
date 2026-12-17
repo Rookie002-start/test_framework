@@ -64,4 +64,10 @@ private:
     unsigned event_count_{};
 };
 
+#ifdef CONFIG_ROBOT_REFEREE
+Referee &registered_referee();
+// Poll from the same thread that controls the registered device lifecycle.
+void poll_referee();
+#endif
+
 } // namespace robot::device::referee

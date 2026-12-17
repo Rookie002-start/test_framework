@@ -1,4 +1,8 @@
 / {
+	aliases {
+		robot-uart = &transport_uart;
+	};
+
 	transport_uart: transport-uart {
 		compatible = "zephyr,uart-emul";
 		status = "okay";
@@ -27,4 +31,8 @@
 		tx-fifo-size = <32>;
 		latch-buffer-size = <32>;
 	};
+};
+
+&can_loopback0 {
+	bitrate = <1000000>;
 };
