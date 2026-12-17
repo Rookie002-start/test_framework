@@ -127,6 +127,9 @@ void CanEndpointStorage::receive(void *context, const CanFrame *frame)
             }
             route.latest_ = sample;
             route.has_latest_ = true;
+            if (route.notification_) {
+                k_sem_give(route.notification_);
+            }
             k_spin_unlock(&s.rx_lock_, key);
             continue;
         }
@@ -374,6 +377,10 @@ EndpointState CanEndpoint::state() const
     return storage_.tx_.state();
 }
 
+LinkSnapshot CanEndpoint::link_snapshot() const { return storage_.tx_.link_snapshot(); }
+void CanEndpoint::watch_link(LinkWatch &watch) { storage_.tx_.watch_link(watch); }
+void CanEndpoint::unwatch_link(LinkWatch &watch) { storage_.tx_.unwatch_link(watch); }
+
 CanState CanEndpoint::link_state() const
 {
     auto &s = storage_;
@@ -393,6 +400,8 @@ bool CanEndpoint::try_take_completion(TxCompletion &completion)
 {
     return storage_.tx_.take_completion(completion);
 }
+
+TxQueue &CanEndpoint::tx_queue() { return storage_.tx_; }
 
 bool CanEndpoint::try_receive(CanFrame &frame, const CanRxRegistration &registration)
 {
@@ -422,6 +431,40 @@ bool CanEndpoint::read_latest(const CanRxRegistration &registration, CanFrame &f
     }
     k_spin_unlock(&s.rx_lock_, key);
     return available;
+}
+
+int CanEndpoint::watch_latest(const CanRxRegistration &registration, k_sem &notification)
+{
+    auto &s = storage_;
+    if (!s.registry_.contains(registration) || !registration.route || !registration.route->latest_only_) {
+        return -EINVAL;
+    }
+    const auto key = k_spin_lock(&s.rx_lock_);
+    auto &route = *registration.route;
+    int status = 0;
+    if (atomic_ptr_get(&s.registry_.owner) != &s || state() != EndpointState::running) {
+        status = -ENETDOWN;
+    } else if (route.notification_) {
+        status = -EBUSY;
+    } else {
+        route.has_latest_ = false;
+        route.notification_ = &notification;
+    }
+    k_spin_unlock(&s.rx_lock_, key);
+    return status;
+}
+
+void CanEndpoint::unwatch_latest(const CanRxRegistration &registration, k_sem &notification)
+{
+    auto &s = storage_;
+    if (!s.registry_.contains(registration) || !registration.route) {
+        return;
+    }
+    const auto key = k_spin_lock(&s.rx_lock_);
+    if (registration.route->notification_ == &notification) {
+        registration.route->notification_ = nullptr;
+    }
+    k_spin_unlock(&s.rx_lock_, key);
 }
 
 CanStats CanEndpoint::snapshot_stats() const

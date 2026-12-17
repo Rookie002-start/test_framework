@@ -9,9 +9,13 @@ enum class TxPriority { normal, high };
 enum class TxOutcome { sent, fifo_submitted, expired, cancelled, failed, unknown };
 enum class EndpointState { stopped, starting, running, recovering, quiescing, faulted };
 
+class TxCompletionReceiver;
+
 struct TxOptions {
     TxPriority priority = TxPriority::normal;
     uint64_t expires_at_us = 0; // Zero means no deadline.
+    TxCompletionReceiver *receiver = nullptr; // Managed communication service only.
+    uint32_t required_session = 0; // Zero accepts the current link session.
 };
 
 struct TxTicket {

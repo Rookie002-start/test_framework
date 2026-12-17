@@ -34,6 +34,7 @@ private:
     RxQueue<UartChunk> rx_;
     UartConfig config_{UartBackend::interrupt};
     k_spinlock rx_lock_{};
+    k_sem *rx_consumer_{};
     UartStats stats_{};
     uint32_t generation_{};
     uint32_t sequence_{};

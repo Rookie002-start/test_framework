@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common/can_frame.hpp"
-#include "communication/submit_result.hpp"
+#include "communication/link.hpp"
 
 #include <stddef.h>
 
@@ -37,6 +37,7 @@ struct CanConfig {
 };
 
 class CanEndpointStorage;
+class TxQueue;
 struct CanRxRegistration;
 struct ServiceEndpoint;
 enum class ServiceWork;
@@ -56,17 +57,26 @@ public:
     int recover();
     EndpointState state() const;
     CanState link_state() const;
+    LinkSnapshot link_snapshot() const;
+    void watch_link(LinkWatch &watch);
+    void unwatch_link(LinkWatch &watch);
 
     Submission try_submit(const CanFrame &frame, TxOptions options = {});
+    // Manual mode only. Managed endpoints deliver through TxOptions::receiver.
     bool try_take_completion(TxCompletion &completion);
     bool try_receive(CanFrame &frame, const CanRxRegistration &registration);
     bool read_latest(const CanRxRegistration &registration, CanFrame &frame);
+    // The Latest route is retained. Attach clears the old sample and gives the
+    // semaphore on each new sample. Detach synchronizes with the RX producer.
+    int watch_latest(const CanRxRegistration &registration, k_sem &notification);
+    void unwatch_latest(const CanRxRegistration &registration, k_sem &notification);
     CanStats snapshot_stats() const;
     bool snapshot_route_stats(const CanRxRegistration &registration, CanRouteStats &stats) const;
 
 private:
     friend struct ServiceEndpoint;
     ServiceWork service();
+    TxQueue &tx_queue();
     CanEndpointStorage &storage_;
 };
 

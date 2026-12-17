@@ -41,10 +41,12 @@ if ROBOT_UART
 config ROBOT_UART_RX_QUEUE_DEPTH
 	int "UART receive queue depth"
 	range 1 256
+	default 32 if ROBOT_REFEREE && ROBOT_UART_INTERRUPT
 	default 16
 	help
 	  Number of UART chunks retained for the consumer. Each chunk holds up
 	  to 32 bytes. Overflow is counted and marks a discontinuity in the stream.
+	  The referee interrupt backend can publish one chunk per received byte.
 
 endif # ROBOT_UART
 

@@ -2,15 +2,26 @@
 
 #include "communication/can/endpoint.hpp"
 
+#include <zephyr/kernel.h>
+
 namespace robot::device::motor::dji {
 
 enum class C620Group { ids_1_to_4, ids_5_to_8 };
 
-// One owner per endpoint and command group. The owner serializes all methods.
+// One owner per endpoint and command group. Methods serialize command staging,
+// submission, and completion delivery from the communication service.
 class C620CurrentGroup {
 public:
+    explicit C620CurrentGroup(C620Group group) : group_(group) { k_mutex_init(&lock_); }
     C620CurrentGroup(communication::CanEndpoint &endpoint, C620Group group)
-        : endpoint_(endpoint), group_(group) {}
+        : C620CurrentGroup(group) { connect(endpoint); }
+    C620CurrentGroup(const C620CurrentGroup &) = delete;
+    C620CurrentGroup &operator=(const C620CurrentGroup &) = delete;
+
+    void connect(communication::CanEndpoint &endpoint,
+                 communication::TxCompletionReceiver *receiver = nullptr);
+    void disconnect();
+    void link_changed();
 
     bool set_current_units(uint8_t motor_id, int current_units, uint64_t expires_at_us);
     void clear_requests();
@@ -24,13 +35,23 @@ private:
         uint64_t expires_at_us;
     };
 
-    communication::CanEndpoint &endpoint_;
-    C620Group group_;
+    bool refresh_link();
+    void clear_requests_locked();
+
+    communication::CanEndpoint *endpoint_{};
+    communication::TxCompletionReceiver *receiver_{};
+    communication::LinkSnapshot link_{};
+    const C620Group group_;
+    mutable k_mutex lock_{};
     Request requests_[4]{};
     communication::TxTicket pending_ticket_{};
     communication::TxCompletion completion_{};
     bool pending_{};
     bool has_completion_{};
 };
+
+#ifdef CONFIG_ROBOT_M3508
+C620CurrentGroup &registered_c620_group();
+#endif
 
 } // namespace robot::device::motor::dji

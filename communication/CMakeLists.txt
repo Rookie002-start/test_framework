@@ -1,5 +1,5 @@
 if(CONFIG_ROBOT_CAN OR CONFIG_ROBOT_UART)
-    target_sources(app PRIVATE endpoint_storage.cpp service.cpp)
+    target_sources(app PRIVATE endpoint_storage.cpp service.cpp tx_completion_dispatcher.cpp)
 endif()
 
 if(CONFIG_ROBOT_CAN)

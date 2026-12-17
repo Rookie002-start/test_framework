@@ -7,6 +7,7 @@
 #include "device/manager/device_manager.hpp"
 #include "device/manager/device_registry.hpp"
 #include "device/motor/dji/protocol/c620.hpp"
+#include "runtime/device_runtime.hpp"
 #endif
 
 #include <string.h>
@@ -240,7 +241,8 @@ ZTEST(transport, test_device_manager_lifecycle)
     using namespace robot::device::motor::dji;
 
     DeviceManager devices;
-    const DeviceContext context{&can, &serial};
+    static const robot::runtime::DeviceRuntime runtime{K_PRIO_PREEMPT(3)};
+    const DeviceContext context{&can, &serial, &runtime};
     const auto *motor = devices.find("m3508");
     const auto *ref = devices.find("referee");
     zassert_not_null(motor);
@@ -248,7 +250,7 @@ ZTEST(transport, test_device_manager_lifecycle)
     zassert_is_null(devices.find("absent"));
     zassert_equal(devices.start_all().status, -EPERM);
 
-    const auto init_error = devices.init_all({&can, nullptr});
+    const auto init_error = devices.init_all({&can, nullptr, &runtime});
     zassert_equal(init_error.status, -ENODEV);
     zassert_str_equal(init_error.name, "referee");
     zassert_equal(motor->state(), DeviceState::initialized);
@@ -277,13 +279,13 @@ ZTEST(transport, test_device_manager_lifecycle)
     const CanFrame feedback{.id = feedback_id(CONFIG_ROBOT_M3508_ID), .size = 8,
                             .data = {0x10, 0, 0, 120, 0, 13, 40}};
     zassert_equal(can.try_submit(feedback).result, SubmitResult::accepted);
-    zassert_true(WAIT_FOR((poll_m3508(), registered_m3508().latest(monotonic_us()).current_raw == 13),
+    zassert_true(WAIT_FOR(registered_m3508().latest(monotonic_us()).current_raw == 13,
                           100000, k_msleep(1)));
 
     const uint8_t result[]{0xa5, 1, 0, 0xff, 0x5d, 2, 0, 2, 0x43, 0x34};
     referee::ResultEvent event{};
     zassert_equal(uart_emul_put_rx_data(uart, result, sizeof(result)), sizeof(result));
-    zassert_true(WAIT_FOR((referee::poll_referee(), referee::registered_referee().try_take_event(event)),
+    zassert_true(WAIT_FOR(referee::registered_referee().try_take_event(event),
                           100000, k_msleep(1)));
     zassert_equal(event.result.winner, 2);
 
@@ -942,7 +944,7 @@ ZTEST(transport, test_busy_hardware_and_deadline_on_both_heads)
     const auto busy = [](void *context, TxQueue::Slot &slot) {
         auto &attempts = *static_cast<unsigned *>(context);
         ++attempts;
-        zassert_equal(slot.options.priority, TxPriority::high);
+        zassert_equal(slot.priority, TxPriority::high);
         return -EAGAIN;
     };
     unsigned attempts = 0;

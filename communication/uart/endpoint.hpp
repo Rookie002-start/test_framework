@@ -1,6 +1,6 @@
 #pragma once
 
-#include "communication/submit_result.hpp"
+#include "communication/link.hpp"
 #include "drivers/uart/uart_types.hpp"
 
 #include <stddef.h>
@@ -44,6 +44,7 @@ struct UartConfig {
 inline constexpr size_t uart_tx_capacity = drivers::uart_payload_capacity;
 
 class UartEndpointStorage;
+class TxQueue;
 struct ServiceEndpoint;
 enum class ServiceWork;
 
@@ -60,16 +61,24 @@ public:
     int recover();
     EndpointState state() const;
     EndpointState link_state() const { return state(); }
+    LinkSnapshot link_snapshot() const;
+    void watch_link(LinkWatch &watch);
+    void unwatch_link(LinkWatch &watch);
 
     Submission try_submit(const uint8_t *data, size_t size, TxOptions options = {});
+    // Manual mode only. Managed endpoints deliver through TxOptions::receiver.
     bool try_take_completion(TxCompletion &completion);
-    // Exactly one stream consumer should handle the chunks in FIFO order.
-    bool try_receive(UartChunk &chunk);
+    // An attached consumer has exclusive access to the FIFO. Claim clears old
+    // chunks. Only the matching consumer may read until it detaches.
+    int claim_rx(k_sem &notification);
+    void release_rx(k_sem &notification);
+    bool try_receive(UartChunk &chunk, const k_sem *consumer = nullptr);
     UartStats snapshot_stats() const;
 
 private:
     friend struct ServiceEndpoint;
     ServiceWork service();
+    TxQueue &tx_queue();
     UartEndpointStorage &storage_;
 };
 

@@ -37,6 +37,7 @@ public:
 
     // Call on one endpoint-consumer thread. Snapshot and event readers can run concurrently.
     void set_link(bool up);
+    void reset();
     void receive(const communication::UartChunk &chunk);
     RefereeSnapshot latest(uint64_t now_us) const;
     RefereeStats stats() const;
@@ -66,8 +67,6 @@ private:
 
 #ifdef CONFIG_ROBOT_REFEREE
 Referee &registered_referee();
-// Poll from the same thread that controls the registered device lifecycle.
-void poll_referee();
 #endif
 
 } // namespace robot::device::referee

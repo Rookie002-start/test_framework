@@ -5,6 +5,10 @@ class CanEndpoint;
 class UartEndpoint;
 }
 
+namespace robot::runtime {
+class DeviceRuntime;
+}
+
 namespace robot::device {
 
 // App supplies the shared endpoints it has started. Devices retain only the
@@ -12,6 +16,7 @@ namespace robot::device {
 struct DeviceContext {
     communication::CanEndpoint *can{};
     communication::UartEndpoint *uart{};
+    const runtime::DeviceRuntime *runtime{};
 };
 
 enum class DeviceState { uninitialized, initialized, started, stopped, error };

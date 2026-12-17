@@ -39,13 +39,14 @@ void UartEndpointStorage::receive(void *context, const uint8_t *data, size_t siz
         auto key = k_spin_lock(&s.rx_lock_);
         chunk.generation = s.generation_;
         chunk.sequence = ++s.sequence_;
-        k_spin_unlock(&s.rx_lock_, key);
         const bool admitted = !discard && s.tx_.state() == EndpointState::running &&
                               s.rx_.push(chunk);
         const auto used = s.rx_.used();
-        key = k_spin_lock(&s.rx_lock_);
         if (admitted) {
             s.consecutive_errors_ = 0;
+            if (s.rx_consumer_) {
+                k_sem_give(s.rx_consumer_);
+            }
         } else {
             s.stats_.rx_dropped_bytes += chunk.size;
             ++s.generation_;
@@ -61,10 +62,12 @@ void UartEndpointStorage::receive(void *context, const uint8_t *data, size_t siz
 
 int UartEndpointStorage::start_driver()
 {
+    const auto key = k_spin_lock(&rx_lock_);
     rx_.clear();
     ++generation_;
     sequence_ = 0;
     consecutive_errors_ = 0;
+    k_spin_unlock(&rx_lock_, key);
     const int status = driver_.start(config_.backend, receive, receive_fault, this);
     if (status == 0) {
         tx_.open_session();
@@ -80,7 +83,9 @@ int UartEndpointStorage::stop_driver()
     }
     const int status = driver_.stop();
     if (status == 0) {
+        const auto key = k_spin_lock(&rx_lock_);
         rx_.clear();
+        k_spin_unlock(&rx_lock_, key);
         // IRQ completion only proves FIFO writes. An interrupted request
         // may already have emitted some bytes on the wire.
         tx_.finish_stopped(TxOutcome::unknown, -ECANCELED);
@@ -172,6 +177,10 @@ EndpointState UartEndpoint::state() const
     return storage_.tx_.state();
 }
 
+LinkSnapshot UartEndpoint::link_snapshot() const { return storage_.tx_.link_snapshot(); }
+void UartEndpoint::watch_link(LinkWatch &watch) { storage_.tx_.watch_link(watch); }
+void UartEndpoint::unwatch_link(LinkWatch &watch) { storage_.tx_.unwatch_link(watch); }
+
 Submission UartEndpoint::try_submit(const uint8_t *data, size_t size, TxOptions options)
 {
     if (data == nullptr || size == 0 || size > uart_tx_capacity) {
@@ -186,11 +195,47 @@ bool UartEndpoint::try_take_completion(TxCompletion &completion)
     return storage_.tx_.take_completion(completion);
 }
 
-bool UartEndpoint::try_receive(UartChunk &chunk)
+TxQueue &UartEndpoint::tx_queue() { return storage_.tx_; }
+
+int UartEndpoint::claim_rx(k_sem &notification)
 {
     auto &s = storage_;
-    return state() == EndpointState::running && s.rx_.pop(chunk) &&
-           chunk.session == s.tx_.session();
+    const auto key = k_spin_lock(&s.rx_lock_);
+    int status = 0;
+    if (state() != EndpointState::running) {
+        status = -ENETDOWN;
+    } else if (s.rx_consumer_) {
+        status = -EBUSY;
+    } else {
+        s.rx_.clear();
+        ++s.generation_;
+        s.rx_consumer_ = &notification;
+    }
+    k_spin_unlock(&s.rx_lock_, key);
+    return status;
+}
+
+void UartEndpoint::release_rx(k_sem &notification)
+{
+    auto &s = storage_;
+    const auto key = k_spin_lock(&s.rx_lock_);
+    if (s.rx_consumer_ == &notification) {
+        s.rx_consumer_ = nullptr;
+        s.rx_.clear();
+        ++s.generation_;
+    }
+    k_spin_unlock(&s.rx_lock_, key);
+}
+
+bool UartEndpoint::try_receive(UartChunk &chunk, const k_sem *consumer)
+{
+    auto &s = storage_;
+    const auto key = k_spin_lock(&s.rx_lock_);
+    const auto link = s.tx_.link_snapshot();
+    const bool available = s.rx_consumer_ == consumer && link.state == EndpointState::running &&
+                           s.rx_.pop(chunk) && chunk.session == link.session;
+    k_spin_unlock(&s.rx_lock_, key);
+    return available;
 }
 
 UartStats UartEndpoint::snapshot_stats() const

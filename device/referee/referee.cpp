@@ -24,6 +24,14 @@ void Referee::set_link(bool up)
     link_up_ = up;
 }
 
+void Referee::reset()
+{
+    set_link(false);
+    StateLock::Guard guard(lock_);
+    event_read_ = 0;
+    event_count_ = 0;
+}
+
 void Referee::receive(const communication::UartChunk &chunk)
 {
     if (!link_up_ || chunk.size > sizeof(chunk.data)) {

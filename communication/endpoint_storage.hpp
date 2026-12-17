@@ -1,6 +1,7 @@
 #pragma once
 
-#include "communication/submit_result.hpp"
+#include "communication/link.hpp"
+#include "communication/tx_completion_dispatcher.hpp"
 
 #include <errno.h>
 #include <stddef.h>
@@ -37,7 +38,9 @@ public:
         TxQueue *owner;
         void *payload;
         Slot *next;
-        TxOptions options;
+        TxPriority priority;
+        uint64_t expires_at_us;
+        TxCompletionBinding binding;
         TxCompletion completion;
     };
     using Send = int (*)(void *, Slot &);
@@ -49,10 +52,14 @@ public:
     Submission submit(const void *prefix, size_t prefix_size, TxOptions options,
                       const void *body = nullptr, size_t body_size = 0);
     Submission reject_invalid();
-    bool take_completion(TxCompletion &completion);
+    bool take_completion(TxCompletion &completion, TxCompletionBinding *binding = nullptr);
+    void manage_completions(bool managed);
     TxStats stats();
     EndpointState state();
     uint32_t session();
+    LinkSnapshot link_snapshot();
+    void watch_link(LinkWatch &watch);
+    void unwatch_link(LinkWatch &watch);
     void set_state(EndpointState state);
     void open_session();
     void link_fault(int status);
@@ -62,6 +69,7 @@ public:
     void record_recovery();
     bool wait_for_publishers();
     void cancel_queued(int status);
+    void settle_faulted();
     void finish_stopped(TxOutcome outcome, int status);
     bool in_flight();
 
@@ -85,6 +93,7 @@ private:
     static size_t priority_index(TxPriority priority) { return priority == TxPriority::high; }
     void finish(Slot &slot, TxOutcome outcome, int status, uint64_t now);
     void error(int status, uint64_t now);
+    void notify_link();
 
     k_spinlock lock_{};
     k_sem publishers_finished_{};
@@ -95,6 +104,7 @@ private:
     Slot *retry_{};
     bool dispatching_{};
     bool callback_completed_{};
+    bool managed_completions_{};
     uint8_t high_streak_{};
     uint32_t publishers_{};
     uint32_t session_{};
@@ -102,6 +112,7 @@ private:
     uint64_t next_sequence_{};
     EndpointState state_{EndpointState::stopped};
     TxStats stats_{};
+    LinkWatch *watches_{};
 };
 
 template<typename Payload, size_t Normal = CONFIG_ROBOT_TX_NORMAL_DEPTH,

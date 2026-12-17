@@ -25,6 +25,7 @@ private:
     RxQueue<CanFrame> fifo_{};
     CanFrame latest_{};
     CanRouteStats stats_{};
+    k_sem *notification_{};
     bool has_latest_{};
 };
 

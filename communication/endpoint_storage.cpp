@@ -5,9 +5,9 @@
 namespace robot::communication {
 namespace {
 
-bool expired(TxOptions options, uint64_t now)
+bool expired(uint64_t expires_at_us, uint64_t now)
 {
-    return options.expires_at_us != 0 && now >= options.expires_at_us;
+    return expires_at_us != 0 && now >= expires_at_us;
 }
 
 } // namespace
@@ -63,12 +63,15 @@ Submission TxQueue::submit(const void *prefix, size_t prefix_size, TxOptions opt
     }
     const size_t priority = priority_index(options.priority);
     auto key = k_spin_lock(&lock_);
-    if (state_ != EndpointState::running) {
+    const auto epoch = options.receiver ? atomic_get(&options.receiver->epoch_) : 0;
+    if (state_ != EndpointState::running ||
+        (options.required_session != 0 && options.required_session != session_) ||
+        (options.receiver && (!managed_completions_ || (epoch & 1) == 0))) {
         ++stats_.unavailable;
         k_spin_unlock(&lock_, key);
         return {SubmitResult::unavailable};
     }
-    if (expired(options, monotonic_us())) {
+    if (expired(options.expires_at_us, monotonic_us())) {
         ++stats_.expired;
         k_spin_unlock(&lock_, key);
         return {SubmitResult::expired};
@@ -93,12 +96,14 @@ Submission TxQueue::submit(const void *prefix, size_t prefix_size, TxOptions opt
     Submission result{SubmitResult::unavailable};
     if (state_ != EndpointState::running || session != session_) {
         ++stats_.unavailable;
-    } else if (expired(options, now)) {
+    } else if (expired(options.expires_at_us, now)) {
         result.result = SubmitResult::expired;
         ++stats_.expired;
     } else {
         result = {SubmitResult::accepted, {session, ++next_sequence_}};
-        slot->options = options;
+        slot->priority = options.priority;
+        slot->expires_at_us = options.expires_at_us;
+        slot->binding = {options.receiver, epoch};
         slot->completion = {.ticket = result.ticket, .queued_at_us = now};
         auto &queue = queued_[priority];
         queue.push(*slot);
@@ -129,13 +134,23 @@ Submission TxQueue::reject_invalid()
     return {SubmitResult::invalid};
 }
 
-bool TxQueue::take_completion(TxCompletion &completion)
+void TxQueue::manage_completions(bool managed)
 {
     const auto key = k_spin_lock(&lock_);
-    Slot *slot = completed_.pop();
+    managed_completions_ = managed;
+    k_spin_unlock(&lock_, key);
+}
+
+bool TxQueue::take_completion(TxCompletion &completion, TxCompletionBinding *binding)
+{
+    const auto key = k_spin_lock(&lock_);
+    Slot *slot = managed_completions_ == (binding != nullptr) ? completed_.pop() : nullptr;
     if (slot != nullptr) {
         completion = slot->completion;
-        free_[priority_index(slot->options.priority)].push(*slot);
+        if (binding) {
+            *binding = slot->binding;
+        }
+        free_[priority_index(slot->priority)].push(*slot);
     }
     k_spin_unlock(&lock_, key);
     return slot != nullptr;
@@ -165,11 +180,59 @@ uint32_t TxQueue::session()
     return session;
 }
 
+LinkSnapshot TxQueue::link_snapshot()
+{
+    const auto key = k_spin_lock(&lock_);
+    const LinkSnapshot result{state_, session_, faults_};
+    k_spin_unlock(&lock_, key);
+    return result;
+}
+
+void TxQueue::watch_link(LinkWatch &watch)
+{
+    const auto key = k_spin_lock(&lock_);
+    for (auto *item = watches_; item; item = item->next_) {
+        if (item == &watch) {
+            k_spin_unlock(&lock_, key);
+            return;
+        }
+    }
+    watch.next_ = watches_;
+    watches_ = &watch;
+    k_sem_give(&watch.notification_);
+    k_spin_unlock(&lock_, key);
+}
+
+void TxQueue::unwatch_link(LinkWatch &watch)
+{
+    const auto key = k_spin_lock(&lock_);
+    auto **link = &watches_;
+    while (*link && *link != &watch) {
+        link = &(*link)->next_;
+    }
+    if (*link) {
+        *link = watch.next_;
+        watch.next_ = nullptr;
+    }
+    k_spin_unlock(&lock_, key);
+}
+
+void TxQueue::notify_link()
+{
+    for (auto *watch = watches_; watch; watch = watch->next_) {
+        k_sem_give(&watch->notification_);
+    }
+}
+
 void TxQueue::set_state(EndpointState state)
 {
     const auto key = k_spin_lock(&lock_);
-    state_ = state;
+    if (state_ != state) {
+        state_ = state;
+        notify_link();
+    }
     k_spin_unlock(&lock_, key);
+    wake_service();
 }
 
 void TxQueue::open_session()
@@ -178,16 +241,22 @@ void TxQueue::open_session()
     ++session_;
     high_streak_ = 0;
     state_ = EndpointState::running;
+    notify_link();
     k_spin_unlock(&lock_, key);
+    wake_service();
 }
 
 void TxQueue::link_fault(int status)
 {
     const auto key = k_spin_lock(&lock_);
     if (state_ == EndpointState::running || state_ == EndpointState::recovering) {
+        const bool changed = state_ != EndpointState::recovering;
         state_ = EndpointState::recovering;
         ++faults_;
         error(status, monotonic_us());
+        if (changed) {
+            notify_link();
+        }
     }
     k_spin_unlock(&lock_, key);
     wake_service();
@@ -211,6 +280,7 @@ bool TxQueue::resume(uint32_t fault_count)
         high_streak_ = 0;
         state_ = EndpointState::running;
         ++stats_.recoveries;
+        notify_link();
     }
     k_spin_unlock(&lock_, key);
     return ready;
@@ -300,12 +370,14 @@ bool TxQueue::in_flight()
 
 void TxQueue::cancel_queued(int status)
 {
+    bool cancelled = false;
     for (auto &queue : queued_) {
         for (;;) {
             const auto key = k_spin_lock(&lock_);
             Slot *slot = queue.pop();
             if (slot != nullptr) {
                 finish(*slot, TxOutcome::cancelled, status, monotonic_us());
+                cancelled = true;
             }
             retry_ = nullptr;
             k_spin_unlock(&lock_, key);
@@ -313,6 +385,9 @@ void TxQueue::cancel_queued(int status)
                 break;
             }
         }
+    }
+    if (cancelled) {
+        wake_service();
     }
 }
 
@@ -324,6 +399,20 @@ void TxQueue::finish_stopped(TxOutcome outcome, int status)
         active_ = nullptr;
     }
     state_ = EndpointState::stopped;
+    notify_link();
+    k_spin_unlock(&lock_, key);
+    wake_service();
+}
+
+void TxQueue::settle_faulted()
+{
+    const auto key = k_spin_lock(&lock_);
+    if (state_ == EndpointState::faulted && active_ != nullptr && !dispatching_) {
+        // Delivery can no longer be established. No slots can be reused by
+        // publishers until stop retires the driver and a new session opens.
+        finish(*active_, TxOutcome::unknown, stats_.last_error, monotonic_us());
+        active_ = nullptr;
+    }
     k_spin_unlock(&lock_, key);
 }
 
@@ -338,7 +427,7 @@ ServiceWork TxQueue::service(void *endpoint, Send send)
     const auto now = monotonic_us();
     bool removed_expired = false;
     for (auto &queue : queued_) {
-        if (queue.head != nullptr && expired(queue.head->options, now)) {
+        if (queue.head != nullptr && expired(queue.head->expires_at_us, now)) {
             Slot *slot = queue.pop();
             if (retry_ == slot) {
                 retry_ = nullptr;
@@ -357,7 +446,7 @@ ServiceWork TxQueue::service(void *endpoint, Send send)
     }
 
     const size_t priority = retry_ != nullptr
-                                ? priority_index(retry_->options.priority)
+                                ? priority_index(retry_->priority)
                                 : queued_[1].head != nullptr &&
                                       (high_streak_ < 3 || queued_[0].head == nullptr);
     auto &queue = queued_[priority];
@@ -367,11 +456,17 @@ ServiceWork TxQueue::service(void *endpoint, Send send)
     callback_completed_ = false;
     k_spin_unlock(&lock_, key);
 
-    const bool closed = state() != EndpointState::running;
+    bool closed = state() != EndpointState::running;
     const auto offered = monotonic_us();
-    const bool past_deadline = expired(slot->options, offered);
+    const bool past_deadline = expired(slot->expires_at_us, offered);
     int status = -ECANCELED;
-    if (!closed) {
+    if (auto *receiver = slot->binding.receiver) {
+        ControlLock receiver_lock(receiver->gate_, K_FOREVER);
+        closed |= atomic_get(&receiver->epoch_) != slot->binding.epoch;
+        if (!closed) {
+            status = past_deadline ? -ETIMEDOUT : send(endpoint, *slot);
+        }
+    } else if (!closed) {
         status = past_deadline ? -ETIMEDOUT : send(endpoint, *slot);
     }
 

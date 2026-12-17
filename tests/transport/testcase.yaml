@@ -26,3 +26,15 @@ tests:
     extra_configs:
       - CONFIG_ROBOT_M3508=y
       - CONFIG_ROBOT_REFEREE=y
+  zephyr_robot.transport.managed:
+    platform_allow:
+      - native_sim/native/64
+    tags:
+      - can
+      - uart
+      - device
+    extra_args:
+      - ROBOT_TEST_MANAGED=ON
+    extra_configs:
+      - CONFIG_ROBOT_M3508=y
+      - CONFIG_ROBOT_REFEREE=y
