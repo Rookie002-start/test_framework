@@ -1,0 +1,17 @@
+menu "Robot devices"
+
+config ROBOT_M3508
+	bool "DJI M3508 with C620 on the application CAN endpoint"
+	depends on CPP && ROBOT_CAN
+
+config ROBOT_M3508_ID
+	int "C620 feedback ID"
+	depends on ROBOT_M3508
+	range 1 8
+	default 1
+
+config ROBOT_REFEREE
+	bool "RoboMaster 2026 V1.3.0 referee regular link on robot-uart"
+	depends on CPP && ROBOT_UART
+
+endmenu

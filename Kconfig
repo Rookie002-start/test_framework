@@ -4,3 +4,4 @@ source "Kconfig.zephyr"
 
 rsource "communication/Kconfig"
 rsource "drivers/Kconfig"
+rsource "device/Kconfig"

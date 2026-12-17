@@ -1,4 +1,7 @@
 #include "communication/endpoint_setup.hpp"
+#include "device/motor/dji/c620_current_group.hpp"
+#include "device/motor/dji/m3508/m3508.hpp"
+#include "device/referee/referee.hpp"
 
 #include <string.h>
 #include <zephyr/device.h>
@@ -26,6 +29,8 @@ constinit robot::drivers::ZephyrUart uart2_driver{uart2, UartPlatform::cooperati
 CanFrame can_rx[CONFIG_ROBOT_CAN_RX_QUEUE_DEPTH];
 CanFrame can2_rx[2];
 CAN_RX_REGISTER(can1, can1_rx, 0x123, 0x7ff, false, can_rx);
+CAN_RX_REGISTER(can1, motor_feedback, 0x201, 0x7ff, false);
+CAN_RX_REGISTER(can1, motor_command, 0x200, 0x7ff, false);
 CAN_RX_REGISTER(can2, can2_fifo, 0x120, 0x7f0, false, can2_rx);
 CAN_RX_REGISTER(can2, can2_latest, 0x123, 0x7ff, false);
 UartChunk serial2_rx[2];
@@ -165,6 +170,69 @@ void drain_completions(void *)
 }
 
 } // namespace
+
+ZTEST(transport, test_dji_device_over_can_endpoint)
+{
+    using namespace robot::device;
+    using namespace robot::device::motor::dji;
+
+    M3508 motor{{1}};
+    motor.set_link(true);
+    const CanFrame feedback{.id = 0x201, .size = 8, .data = {0x10, 0, 0, 120, 0, 4, 40}};
+    zassert_equal(can.try_submit(feedback).result, SubmitResult::accepted);
+    TxCompletion completion{};
+    zassert_true(WAIT_FOR(can.try_take_completion(completion), 100000, k_msleep(1)));
+    CanFrame received{};
+    zassert_true(WAIT_FOR(can.read_latest(motor_feedback, received), 100000, k_msleep(1)));
+    motor.receive(received);
+    zassert_equal(motor.latest(monotonic_us()).state, Availability::online);
+
+    C620CurrentGroup group{can, C620Group::ids_1_to_4};
+    const auto now = monotonic_us();
+    zassert_true(group.set_current_units(1, 400, now + 100000));
+    zassert_true(group.set_current_units(2, -10, now + 100000));
+    zassert_true(group.set_current_units(3, 300, now + 1));
+    zassert_false(group.set_current_units(5, 100, now + 100000));
+    const auto request = group.submit(now + 1);
+    zassert_equal(request.result, SubmitResult::accepted);
+    zassert_equal(group.submit(now).result, SubmitResult::busy);
+    zassert_true(WAIT_FOR(can.try_take_completion(completion), 100000, k_msleep(1)));
+    zassert_false(group.accept_completion({}));
+    zassert_true(group.accept_completion(completion));
+    zassert_true(group.latest_completion(completion));
+    zassert_true(completion.ticket == request.ticket);
+    zassert_equal(completion.outcome, TxOutcome::sent);
+    zassert_true(WAIT_FOR(can.read_latest(motor_command, received), 100000, k_msleep(1)));
+    const uint8_t bytes[]{0x01, 0x90, 0xff, 0xf6, 0, 0, 0, 0};
+    zassert_mem_equal(received.data, bytes, sizeof(bytes));
+}
+
+ZTEST(transport, test_referee_device_over_uart_endpoint)
+{
+    using namespace robot::device;
+    referee::Referee reader;
+    reader.set_link(true);
+#ifdef CONFIG_ROBOT_UART_INTERRUPT
+    auto &endpoint = serial;
+    const auto *port = uart;
+#else
+    auto &endpoint = async_serial;
+    const auto *port = uart_async;
+#endif
+    const uint8_t result[]{0xa5, 1, 0, 0xff, 0x5d, 2, 0, 2, 0x43, 0x34};
+    size_t received = 0;
+    zassert_equal(uart_emul_put_rx_data(port, result, sizeof(result)), sizeof(result));
+    while (received < sizeof(result)) {
+        UartChunk chunk{};
+        zassert_true(WAIT_FOR(endpoint.try_receive(chunk), 100000, k_msleep(1)));
+        received += chunk.size;
+        reader.receive(chunk);
+    }
+    zassert_equal(reader.latest(monotonic_us()).state, Availability::online);
+    referee::ResultEvent event{};
+    zassert_true(reader.try_take_event(event));
+    zassert_equal(event.result.winner, 2);
+}
 
 #ifdef CONFIG_ROBOT_UART_DMA
 ZTEST(transport, test_async_uart_requires_dma_resources)
