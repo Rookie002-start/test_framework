@@ -123,6 +123,12 @@ CAN_RX_REGISTER_CALLBACK(can2, extended_callback, 0x128, 0x1fffffff, true, recor
                          &callback_extended);
 CAN_RX_REGISTER_CALLBACK(can2, paused_callback, 0x12c, 0x7ff, false, pause_first_callback,
                          &blocking_callback);
+CAN_RX_REGISTER_DIRECT(can2, direct_callback, 0x12c, 0x7ff, false);
+
+void count_direct(const CanFrame &, void *context)
+{
+    atomic_inc(static_cast<atomic_t *>(context));
+}
 
 void send_can2(const CanFrame &frame)
 {
@@ -517,6 +523,10 @@ ZTEST(transport, test_can_callbacks_fan_out_and_preserve_cached_frames)
 ZTEST(transport, test_can_callbacks_overflow_and_retire_on_stop)
 {
     const CanFrame sent{.id = 0x12c, .size = 1, .data = {0x73}};
+    atomic_t direct_calls{};
+    zassert_equal(can.bind_rx(direct_callback, count_direct, &direct_calls), -EINVAL);
+    zassert_ok(can2.bind_rx(direct_callback, count_direct, &direct_calls));
+    zassert_equal(can2.bind_rx(direct_callback, count_direct, &direct_calls), -EBUSY);
     const auto before = can2.snapshot_stats();
     send_can2(sent);
     zassert_ok(k_sem_take(&callback_paused, K_MSEC(100)));
@@ -531,6 +541,9 @@ ZTEST(transport, test_can_callbacks_overflow_and_retire_on_stop)
     }
     zassert_equal(can2.snapshot_stats().rx_callback_dropped, before.rx_callback_dropped + 1);
     zassert_equal(can2.snapshot_stats().rx_dropped, before.rx_dropped);
+    // Direct delivery did not wait for the blocked notifier, even when its
+    // queue was full. Each driver callback already completed before TX done.
+    zassert_equal(atomic_get(&direct_calls), CONFIG_ROBOT_CAN_CALLBACK_QUEUE_DEPTH + 2);
     zassert_equal(can2.stop(), -ETIMEDOUT);
     k_sem_give(&callback_release);
     zassert_ok(can2.stop());
@@ -542,6 +555,13 @@ ZTEST(transport, test_can_callbacks_overflow_and_retire_on_stop)
     send_can2(sent);
     zassert_true(WAIT_FOR(atomic_get(&blocking_callback.calls) == 2, 100000, k_msleep(1)));
     zassert_true(can2.try_receive(received, can2_fifo));
+    zassert_equal(atomic_get(&direct_calls), CONFIG_ROBOT_CAN_CALLBACK_QUEUE_DEPTH + 2);
+    zassert_ok(can2.bind_rx(direct_callback, count_direct, &direct_calls));
+    can2.unbind_rx(direct_callback, &direct_calls);
+    send_can2(sent);
+    zassert_true(WAIT_FOR(atomic_get(&blocking_callback.calls) == 3, 100000, k_msleep(1)));
+    zassert_true(can2.try_receive(received, can2_fifo));
+    zassert_equal(atomic_get(&direct_calls), CONFIG_ROBOT_CAN_CALLBACK_QUEUE_DEPTH + 2);
 }
 
 ZTEST(transport, test_can_frame_boundaries_and_filter)

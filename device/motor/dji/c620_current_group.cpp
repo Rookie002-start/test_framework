@@ -2,6 +2,7 @@
 
 #include "communication/endpoint_storage.hpp"
 #include "device/motor/dji/protocol/c620.hpp"
+#include "device/motor/dji/protocol/c610.hpp"
 #include "device/protocol/encoder.hpp"
 
 namespace robot::device::motor::dji {
@@ -54,12 +55,33 @@ bool C620CurrentGroup::set_current_units(uint8_t motor_id, int current_units, ui
 {
     ControlLock guard(lock_, K_FOREVER);
     const unsigned first = group_ == C620Group::ids_1_to_4 ? 1 : 5;
-    if (motor_id < first || motor_id >= first + 4 || !valid_current_units(current_units) ||
+    if (motor_id < first || motor_id >= first + 4 ||
+        !(c610_slots_[motor_id - first] ? valid_c610_current_units(current_units) :
+                                        valid_current_units(current_units)) ||
         expires_at_us == 0 || !refresh_link()) {
         return false;
     }
     requests_[motor_id - first] = {static_cast<int16_t>(current_units), expires_at_us};
     return true;
+}
+
+void C620CurrentGroup::set_c610_slot(uint8_t motor_id)
+{
+    ControlLock guard(lock_, K_FOREVER);
+    const unsigned first = group_ == C620Group::ids_1_to_4 ? 1 : 5;
+    if (motor_id >= first && motor_id < first + 4) {
+        c610_slots_[motor_id - first] = true;
+        requests_[motor_id - first] = {};
+    }
+}
+
+void C620CurrentGroup::clear_request(uint8_t motor_id)
+{
+    ControlLock guard(lock_, K_FOREVER);
+    const unsigned first = group_ == C620Group::ids_1_to_4 ? 1 : 5;
+    if (motor_id >= first && motor_id < first + 4) {
+        requests_[motor_id - first] = {};
+    }
 }
 
 void C620CurrentGroup::clear_requests()

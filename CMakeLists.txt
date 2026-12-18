@@ -5,7 +5,7 @@ project(zephyr_robot)
 
 target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_sources(app PRIVATE app/main.cpp)
-if(CONFIG_ROBOT_CAN AND NOT CONFIG_ROBOT_M3508)
+if(CONFIG_ROBOT_CAN AND NOT (CONFIG_ROBOT_M3508 OR CONFIG_ROBOT_M2006 OR CONFIG_ROBOT_DM))
     target_sources(app PRIVATE app/can_rx.cpp)
 endif()
 add_subdirectory(drivers)

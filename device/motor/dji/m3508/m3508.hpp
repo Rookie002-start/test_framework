@@ -1,7 +1,7 @@
 #pragma once
 
-#include "common/can_frame.hpp"
-#include "device/state_lock.hpp"
+#include "device/motor/feedback_state.hpp"
+#include "device/motor/dji/feedback_conversion.hpp"
 
 namespace robot::device::motor::dji {
 
@@ -30,24 +30,21 @@ struct MotorSnapshot {
 
 class M3508 {
 public:
-    explicit M3508(M3508Config config) : config_(config) {}
+    explicit M3508(M3508Config config)
+        : config_(config), conversion_(config.reverse, config.rotor_turns_per_shaft_turn,
+                                      config.feedback_amperes_per_unit) {}
 
     // The endpoint owner serializes updates. Readers can run concurrently.
-    void set_link(bool up);
+    void set_link(bool up) { feedback_.set_link(up); }
     void receive(const CanFrame &frame);
     MotorSnapshot latest(uint64_t now_us) const;
+    bool is_online(uint64_t now_us) const { return latest(now_us).state == Availability::online; }
     bool supports_current_command() const;
 
 private:
     const M3508Config config_;
-    mutable StateLock lock_;
-    MotorSnapshot sample_{};
-    uint32_t sample_session_{};
-    uint32_t session_{};
-    uint32_t sequence_{};
-    bool link_up_{};
-    bool seen_{};
-    bool received_{};
+    const FeedbackConversion conversion_;
+    FeedbackState<MotorSnapshot> feedback_;
 };
 
 #ifdef CONFIG_ROBOT_M3508

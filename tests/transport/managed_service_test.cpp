@@ -2,7 +2,9 @@
 #include "device/manager/device_manager.hpp"
 #include "device/motor/dji/c620_current_group.hpp"
 #include "device/motor/dji/m3508/m3508.hpp"
+#include "device/motor/dji/m2006/m2006.hpp"
 #include "device/motor/dji/protocol/c620.hpp"
+#include "device/motor/dm/dm_device.hpp"
 #include "device/referee/referee.hpp"
 #include "runtime/device_runtime.hpp"
 
@@ -31,6 +33,9 @@ UartEndpointStorage uart_storage{uart_driver, uart_tx, uart_rx};
 CanEndpoint can{can_storage};
 UartEndpoint uart{uart_storage};
 CAN_RX_REGISTER(can1, group_command, CONFIG_ROBOT_M3508_ID <= 4 ? 0x200 : 0x1ff, 0x7ff, false);
+#ifdef CONFIG_ROBOT_DM
+CAN_RX_REGISTER(can1, dm_command, CONFIG_ROBOT_DM_ID, 0x7ff, false);
+#endif
 
 K_MSGQ_DEFINE(first_done, sizeof(TxCompletion), 4, alignof(TxCompletion));
 K_MSGQ_DEFINE(second_done, sizeof(TxCompletion), 4, alignof(TxCompletion));
@@ -103,6 +108,31 @@ ZTEST(managed_service, test_devices_completions_and_recovery)
     zassert_true(WAIT_FOR(registered_m3508().latest(monotonic_us()).state == Availability::online,
                           100000, k_msleep(1)));
 
+#ifdef CONFIG_ROBOT_M2006
+    const CanFrame c610_feedback{.id = feedback_id(CONFIG_ROBOT_M2006_ID), .size = 8,
+                                 .data = {0x10, 0, 0, 120, 0, 27, 0, 0}};
+    expect_completion(first_done, can.try_submit(c610_feedback, {.receiver = &first}), TxOutcome::sent);
+    zassert_equal(registered_m2006().latest(monotonic_us()).current_raw, 27);
+    zassert_true(registered_m2006().is_online(monotonic_us()));
+    zassert_true(&registered_c620_group() == &registered_c610_group());
+    zassert_false(registered_c610_group().set_current_units(CONFIG_ROBOT_M2006_ID, 10001,
+                                                            monotonic_us() + 10000));
+#endif
+#ifdef CONFIG_ROBOT_DM
+    const CanFrame dm_feedback{.id = CONFIG_ROBOT_DM_MASTER_ID, .size = 8,
+        .data = {0x10 | (CONFIG_ROBOT_DM_ID & 0xf), 0xff, 0xff, 0, 0, 0, 40, 41}};
+    expect_completion(first_done, can.try_submit(dm_feedback, {.receiver = &first}), TxOutcome::sent);
+    zassert_true(robot::device::motor::dm::registered_dm().is_online(monotonic_us()));
+    zassert_equal(robot::device::motor::dm::registered_dm().latest(monotonic_us()).rotor_temperature_c, 41);
+    const auto mit = robot::device::motor::dm::submit_dm(
+        robot::device::motor::dm::MitCommand{0, 0, 0, 0, 0}, monotonic_us() + 100000);
+    zassert_equal(mit.result, SubmitResult::accepted);
+    CanFrame mit_sent{};
+    zassert_true(WAIT_FOR(can.read_latest(dm_command, mit_sent), 100000, k_msleep(1)));
+    const uint8_t mit_zero[]{0x7f, 0xff, 0x7f, 0xf0, 0, 0, 0x07, 0xff};
+    zassert_mem_equal(mit_sent.data, mit_zero, sizeof(mit_zero));
+#endif
+
     const uint8_t byte = 0x42;
     expect_completion(first_done, uart.try_submit(&byte, 1, {.receiver = &first}),
                       TxOutcome::fifo_submitted);
@@ -129,17 +159,30 @@ ZTEST(managed_service, test_devices_completions_and_recovery)
     auto &group = registered_c620_group();
     auto now = monotonic_us();
     zassert_true(group.set_current_units(CONFIG_ROBOT_M3508_ID, 300, now + 500000));
+#ifdef CONFIG_ROBOT_M2006
+    zassert_true(group.set_current_units(CONFIG_ROBOT_M2006_ID, -10000, now + 500000));
+#endif
     const auto command = group.submit(now);
     zassert_equal(command.result, SubmitResult::accepted);
     zassert_true(WAIT_FOR(group.latest_completion(completion), 100000, k_msleep(1)));
     zassert_true(completion.ticket == command.ticket);
+    CanFrame current_sent{};
+    zassert_true(WAIT_FOR(can.read_latest(group_command, current_sent), 100000, k_msleep(1)));
+    const unsigned m3508_slot = (CONFIG_ROBOT_M3508_ID - 1) % 4;
+    zassert_equal(current_sent.data[2 * m3508_slot], 0x01);
+    zassert_equal(current_sent.data[2 * m3508_slot + 1], 0x2c);
+#ifdef CONFIG_ROBOT_M2006
+    const unsigned m2006_slot = (CONFIG_ROBOT_M2006_ID - 1) % 4;
+    zassert_equal(current_sent.data[2 * m2006_slot], 0xd8);
+    zassert_equal(current_sent.data[2 * m2006_slot + 1], 0xf0);
+#endif
 
     // Force a transport fault beneath the endpoint. The service owns recover().
     const auto old_can_session = can.link_snapshot().session;
     zassert_ok(can_stop(can_controller));
     zassert_equal(can.try_submit(feedback).result, SubmitResult::accepted);
     zassert_true(WAIT_FOR(can.state() == EndpointState::recovering &&
-                          registered_m3508().latest(monotonic_us()).state == Availability::link_down,
+                          registered_m3508().latest(monotonic_us()).state == Availability::timed_out,
                           100000, k_msleep(1)));
     zassert_ok(can_start(can_controller));
     zassert_true(WAIT_FOR(can.link_snapshot().session != old_can_session, 200000, k_msleep(1)));
@@ -152,6 +195,8 @@ ZTEST(managed_service, test_devices_completions_and_recovery)
     zassert_true(WAIT_FOR(can.read_latest(group_command, sent), 100000, k_msleep(1)));
     const uint8_t zero[8]{};
     zassert_mem_equal(sent.data, zero, sizeof(zero));
+    expect_completion(first_done, can.try_submit(feedback, {.receiver = &first}), TxOutcome::sent);
+    zassert_true(registered_m3508().is_online(monotonic_us()));
 
     const auto old_uart_session = uart.link_snapshot().session;
     uart_emul_set_errors(uart_controller, UART_ERROR_FRAMING | UART_ERROR_OVERRUN);
@@ -166,6 +211,15 @@ ZTEST(managed_service, test_devices_completions_and_recovery)
 
     zassert_ok(devices.stop_all().status);
     expect_completion(first_done, can.try_submit(feedback, {.receiver = &first}), TxOutcome::sent);
+#ifdef CONFIG_ROBOT_M2006
+    expect_completion(first_done, can.try_submit(c610_feedback, {.receiver = &first}), TxOutcome::sent);
+    zassert_equal(registered_m2006().latest(monotonic_us()).state, Availability::link_down);
+#endif
+#ifdef CONFIG_ROBOT_DM
+    expect_completion(first_done, can.try_submit(dm_feedback, {.receiver = &first}), TxOutcome::sent);
+    zassert_equal(robot::device::motor::dm::registered_dm().latest(monotonic_us()).state,
+                  Availability::link_down);
+#endif
     send_result();
     k_msleep(20);
     zassert_ok(devices.start_all().status);

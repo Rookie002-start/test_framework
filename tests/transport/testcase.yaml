@@ -37,4 +37,6 @@ tests:
       - ROBOT_TEST_MANAGED=ON
     extra_configs:
       - CONFIG_ROBOT_M3508=y
+      - CONFIG_ROBOT_M2006=y
+      - CONFIG_ROBOT_DM=y
       - CONFIG_ROBOT_REFEREE=y

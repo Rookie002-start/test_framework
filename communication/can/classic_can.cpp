@@ -103,11 +103,19 @@ void CanEndpointStorage::receive(void *context, const CanFrame *frame)
         k_spin_unlock(&s.rx_lock_, key);
         return;
     }
-    k_spin_unlock(&s.rx_lock_, key);
-
     CanFrame sample = *frame;
     sample.session = session;
     sample.sequence = sequence;
+    // Deliver the direct routes while serialized with bind/unbind and other
+    // RX producers. No queue or deferred notification is involved.
+    if (s.tx_.state() == EndpointState::running && s.tx_.session() == session) {
+        for (const auto &entry : s.registry_) {
+            if (entry.direct && entry.direct->callback && entry.matches(sample)) {
+                entry.direct->callback(sample, entry.direct->context);
+            }
+        }
+    }
+    k_spin_unlock(&s.rx_lock_, key);
     bool notify = false;
     // Every matching registration gets the same sample and sequence number.
     for (const auto &entry : s.registry_) {
@@ -319,6 +327,13 @@ int CanEndpoint::stop()
             return s.fault(status);
         }
         s.clear_rx();
+        const auto key = k_spin_lock(&s.rx_lock_);
+        for (const auto &entry : s.registry_) {
+            if (entry.direct) {
+                *entry.direct = {};
+            }
+        }
+        k_spin_unlock(&s.rx_lock_, key);
         atomic_ptr_set(&s.registry_.owner, nullptr);
     }
     const auto key = k_spin_lock(&s.rx_lock_);
@@ -463,6 +478,45 @@ void CanEndpoint::unwatch_latest(const CanRxRegistration &registration, k_sem &n
     const auto key = k_spin_lock(&s.rx_lock_);
     if (registration.route->notification_ == &notification) {
         registration.route->notification_ = nullptr;
+    }
+    k_spin_unlock(&s.rx_lock_, key);
+}
+
+bool CanEndpoint::owns_rx_registration(const CanRxRegistration &registration) const
+{
+    return storage_.registry_.contains(registration) &&
+           atomic_ptr_get(&storage_.registry_.owner) == &storage_;
+}
+
+int CanEndpoint::bind_rx(const CanRxRegistration &registration, CanRxCallback callback,
+                         void *context)
+{
+    auto &s = storage_;
+    if (!s.registry_.contains(registration) || !registration.direct || !callback) {
+        return -EINVAL;
+    }
+    const auto key = k_spin_lock(&s.rx_lock_);
+    int status = 0;
+    if (atomic_ptr_get(&s.registry_.owner) != &s || state() != EndpointState::running) {
+        status = -ENETDOWN;
+    } else if (registration.direct->callback) {
+        status = -EBUSY;
+    } else {
+        *registration.direct = {callback, context};
+    }
+    k_spin_unlock(&s.rx_lock_, key);
+    return status;
+}
+
+void CanEndpoint::unbind_rx(const CanRxRegistration &registration, void *context)
+{
+    auto &s = storage_;
+    if (!s.registry_.contains(registration) || !registration.direct) {
+        return;
+    }
+    const auto key = k_spin_lock(&s.rx_lock_);
+    if (atomic_ptr_get(&s.registry_.owner) == &s && registration.direct->context == context) {
+        *registration.direct = {};
     }
     k_spin_unlock(&s.rx_lock_, key);
 }

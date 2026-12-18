@@ -10,6 +10,48 @@ config ROBOT_M3508_ID
 	range 1 8
 	default 1
 
+config ROBOT_M2006
+	bool "DJI M2006 with C610 on the application CAN endpoint"
+	depends on CPP && ROBOT_CAN
+
+config ROBOT_M2006_ID
+	int "C610 motor ID"
+	depends on ROBOT_M2006
+	range 1 8
+	default 2
+
+config ROBOT_DM
+	bool "Damiao MIT motor on the application CAN endpoint"
+	depends on CPP && ROBOT_CAN
+
+config ROBOT_DM_ID
+	hex "Damiao motor CAN ID"
+	depends on ROBOT_DM
+	range 0x0 0x7fe
+	default 0x1
+
+config ROBOT_DM_MASTER_ID
+	hex "Damiao feedback Master ID"
+	depends on ROBOT_DM
+	range 0x0 0x7ff
+	default 0x11
+
+choice ROBOT_DM_MODEL
+	prompt "Damiao MIT mapping profile"
+	depends on ROBOT_DM
+	default ROBOT_DM_4310
+
+config ROBOT_DM_4310
+	bool "DM4310"
+
+config ROBOT_DM_4310_48V
+	bool "DM4310 48V"
+
+config ROBOT_DM_4340
+	bool "DM4340"
+
+endchoice
+
 config ROBOT_REFEREE
 	bool "RoboMaster 2026 V1.3.0 referee regular link on robot-uart"
 	depends on CPP && ROBOT_UART

@@ -39,6 +39,7 @@ struct CanConfig {
 class CanEndpointStorage;
 class TxQueue;
 struct CanRxRegistration;
+using CanRxCallback = void (*)(const CanFrame &, void *);
 struct ServiceEndpoint;
 enum class ServiceWork;
 
@@ -70,6 +71,11 @@ public:
     // semaphore on each new sample. Detach synchronizes with the RX producer.
     int watch_latest(const CanRxRegistration &registration, k_sem &notification);
     void unwatch_latest(const CanRxRegistration &registration, k_sem &notification);
+    // Direct callbacks run in the driver RX context (potentially ISR), under
+    // the RX spinlock. They must be bounded and must not call endpoint APIs.
+    bool owns_rx_registration(const CanRxRegistration &registration) const;
+    int bind_rx(const CanRxRegistration &registration, CanRxCallback callback, void *context);
+    void unbind_rx(const CanRxRegistration &registration, void *context);
     CanStats snapshot_stats() const;
     bool snapshot_route_stats(const CanRxRegistration &registration, CanRouteStats &stats) const;
 

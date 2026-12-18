@@ -34,6 +34,10 @@ struct CanRxRegistration {
     CanRxRoute *route{};
     void (*callback)(const CanFrame &, void *){};
     void *user_data{};
+    struct DirectBinding {
+        CanRxCallback callback{};
+        void *context{};
+    } *direct{};
 
     bool matches(const CanFrame &frame) const
     {
@@ -101,3 +105,9 @@ private:
 #define CAN_RX_REGISTER_CALLBACK(bus, name, id, mask, extended, callback, user_data)             \
     static_assert((callback) != nullptr, "CAN RX callback must be non-null");                    \
     ROBOT_CAN_RX_ENTRY(bus, name, id, mask, extended, nullptr, (callback), (user_data))
+
+// A direct route is inactive until bind_rx(); unbind_rx() waits for any
+// running callback. It uses the same filters as existing CAN RX routes.
+#define CAN_RX_REGISTER_DIRECT(bus, name, id, mask, extended)                                    \
+    static ::robot::communication::CanRxRegistration::DirectBinding name##_binding{};          \
+    ROBOT_CAN_RX_ENTRY(bus, name, id, mask, extended, nullptr, nullptr, nullptr, &name##_binding)

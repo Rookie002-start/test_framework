@@ -9,13 +9,18 @@ if(ROBOT_TEST_MANAGED)
 else()
     target_sources(app PRIVATE transport_test.cpp can_rx_extended.cpp)
 endif()
-if(CONFIG_ROBOT_M3508 AND CONFIG_ROBOT_REFEREE)
+if(CONFIG_ROBOT_M3508 OR CONFIG_ROBOT_M2006 OR CONFIG_ROBOT_DM OR CONFIG_ROBOT_REFEREE)
     add_subdirectory(../../device device)
-else()
+endif()
+if(NOT CONFIG_ROBOT_M3508)
+    target_sources(app PRIVATE ../../device/motor/dji/m3508/m3508.cpp)
+endif()
+if(NOT (CONFIG_ROBOT_M3508 OR CONFIG_ROBOT_M2006))
     target_sources(app PRIVATE ../../device/motor/dji/protocol/c620.cpp
-                               ../../device/motor/dji/m3508/m3508.cpp
-                               ../../device/motor/dji/c620_current_group.cpp
-                               ../../device/referee/protocol/serial_2026.cpp
+                               ../../device/motor/dji/c620_current_group.cpp)
+endif()
+if(NOT CONFIG_ROBOT_REFEREE)
+    target_sources(app PRIVATE ../../device/referee/protocol/serial_2026.cpp
                                ../../device/referee/referee.cpp)
 endif()
 if(CONFIG_ROBOT_UART_DMA)

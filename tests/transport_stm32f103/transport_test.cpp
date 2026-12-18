@@ -46,6 +46,21 @@ void record_can_frame(const CanFrame &frame, void *user_data)
 
 CAN_RX_REGISTER_CALLBACK(can1, can_callback_route, can_id, 0x7ff, false, record_can_frame,
                          &can_callback_frame);
+CAN_RX_REGISTER_DIRECT(can1, can_direct_route, can_id, 0x7ff, false);
+
+struct DirectProbe {
+    CanFrame frame{};
+    atomic_t calls{};
+    bool in_isr{};
+};
+
+void record_direct_frame(const CanFrame &frame, void *context)
+{
+    auto &probe = *static_cast<DirectProbe *>(context);
+    probe.frame = frame;
+    probe.in_isr = k_is_in_isr();
+    atomic_inc(&probe.calls);
+}
 TxStorage<CanFrame> can_tx;
 TxStorage<UartPayload> uart_tx;
 CanEndpointStorage can_storage{can_driver, can_tx, CanBus::can1};
@@ -65,6 +80,8 @@ void *setup()
 ZTEST(transport_stm32f103, test_can_internal_loopback)
 {
     zassert_ok(can.start({.loopback = true}), "Could not start CAN1 in loopback");
+    DirectProbe probe;
+    zassert_ok(can.bind_rx(can_direct_route, record_direct_frame, &probe));
 
     constexpr CanFrame frames[] = {
         {.id = can_id, .received_at_us = 0, .size = 0, .extended = false, .data = {}},
@@ -73,6 +90,7 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
     };
 
     const auto before = can.snapshot_stats();
+    unsigned direct_calls = 0;
     for (const auto &sent : frames) {
         zassert_true(can.try_submit(sent).result == SubmitResult::accepted, "CAN TX submission failed");
 
@@ -83,6 +101,11 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
         zassert_equal(received.extended, sent.extended, "CAN frame format differs");
         zassert_equal(received.size, sent.size, "CAN payload length differs");
         zassert_mem_equal(received.data, sent.data, sent.size, "CAN payload differs");
+        zassert_equal(atomic_get(&probe.calls), ++direct_calls);
+        zassert_true(probe.in_isr);
+        zassert_equal(probe.frame.session, received.session);
+        zassert_equal(probe.frame.sequence, received.sequence);
+        zassert_mem_equal(probe.frame.data, received.data, received.size);
         zassert_ok(k_sem_take(&can_callback_ready, K_MSEC(timeout_ms)), "CAN callback timed out");
         zassert_equal(can_callback_frame.session, received.session);
         zassert_equal(can_callback_frame.sequence, received.sequence);
@@ -100,6 +123,7 @@ ZTEST(transport_stm32f103, test_can_internal_loopback)
         zassert_true(can.try_take_completion(completion));
         zassert_equal(completion.outcome, TxOutcome::sent);
     }
+    can.unbind_rx(can_direct_route, &probe);
     zassert_ok(can.stop());
 }
 
